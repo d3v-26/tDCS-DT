@@ -186,7 +186,7 @@ through `optional_import`, so `pip install monai` does not install it, and the f
 Only `train_old.py` imports them.
 
 **GPUs: how many RTX PRO 6000s?** One is enough for 256³ (bf16, bs1: 74 GiB of 96). Batch size 2 per GPU OOMs even on
-96 GB, so global batch = number of GPUs. **2 GPUs were chosen:** global batch 2 matches the original setting, and it is
+96 GB, so global batch = number of GPUs. **2 GPUs were chosen:** global batch 2 matches the paper (the original code defaulted to `-batch_size 1`), and it is
 about 1.7× faster than one GPU. 4 GPUs would double the global batch to 4 and need an lr re-check, for diminishing returns.
 
 **`slurm/train.sbatch`** now targets `hpg-rtx6000`, `--gpus=rtx_pro_6000:2`, 16 CPU, 128 GB, 3 days. It launches through
@@ -215,3 +215,411 @@ The user found a definition in an earlier session. It is now `utils.mscr_loss` a
 - Background false positives (pred > 0 where label = 0) are not penalised. The full-volume MAE/MSE cover those.
 - Provenance is unconfirmed (not in the repo history). Check it against the paper's methods section before comparing numbers.
 - The implementation (`(pred-label)[mask]`) was checked numerically against the pasted original (5 random volumes: identical values; empty mask returns 0).
+
+---
+
+## 7. Training outcome, test results, comparison with the paper, code audit (2026-11-26)
+
+### 7a. Training run (job 52782720)
+COMPLETED in 15 h 12 min on 2× RTX PRO 6000 (2026-11-25 12:51 to 2026-11-26 04:03), exit 0, no NaN/errors. 1.19 s/it, data wait ≈ 0.
+- Val MAE (every 2 epochs): 0.341 (ep 2) → 0.042 (ep 20) → **best 0.03869 at epoch 48** → drifts up to 0.0410 at epoch 120 (mild overfitting; the last ~70 epochs did not help).
+- `Models/best_model.pth` = epoch 48. `Models/best_model_last.pth` = epoch 120 (resumable).
+- Late-training loss scale: L1 ≈ 0.04, ECE ≈ 1.1–2.0 (dominates the total), CE ≈ 0 on most steps but spikes to ~1 (window average) in about half of the logged windows, even at the end.
+
+### 7b. Test (job 52911567, `slurm/test.sbatch`, 1× RTX PRO 6000, 5 min)
+`test.py` on `Models/best_model.pth`, 256³ sliding window, labels clipped at 3.0. Log: `logs/tdcs_test_52911567.out`. Predictions: `Results/best_model/*_output_J.nii.gz` (88 files).
+
+| Group | MAE | MSE | SSIM | ECE (`reg_ece`) | MSCR | Montage acc. |
+|---|---|---|---|---|---|---|
+| All (n=88) | 0.03420 | 0.02594 | 0.74383 | 0.49968 | 0.06450 | 50.0 % |
+| Old (n=46) | 0.02329 | 0.01757 | 0.80405 | 0.65397 | 0.06861 | 50.0 % |
+| Young / HCP (n=42) | 0.04616 | 0.03509 | 0.67787 | 0.33070 | 0.06000 | 50.0 % |
+
+### 7c. Comparison with the published numbers
+Paper: Stolte et al., MICCAI 2024, LNCS 15002, pp. 465–475, https://papers.miccai.org/miccai-2024/paper/1533_paper.pdf
+
+| | MAE | MSE | SSIM | ECE |
+|---|---|---|---|---|
+| Paper full model (Table 1) | 0.03836 | 0.02754 | 0.7275 | 0.04823 |
+| **Ours, All** | **0.03420** | **0.02594** | **0.7438** | not comparable |
+| Paper older adults (Table 2) | 0.02408 | 0.01885 | 0.8208 | 0.02821 |
+| **Ours, Old** | **0.02329** | **0.01757** | 0.8041 | |
+| Paper HCP (Table 2) | 0.05401 | 0.03706 | 0.6254 | 0.07017 |
+| **Ours, Young** | **0.04616** | **0.03509** | **0.6779** | |
+
+Paper Table 1 ablation (for reference): L_MAE 0.03702 / 0.02727 / 0.6658 / 0.05172; L_MAE+L_CE 0.04272 / 0.03779 / 0.7215 / 1.062;
+L_MAE+L_ECE 0.04790 / 0.03049 / 0.6078 / 0.04980.
+
+- Regression metrics match or beat the paper everywhere except Old SSIM (0.804 vs 0.821). The older-vs-younger gap is reproduced.
+- The SSIM values were computed under bf16 autocast (see 7e, A2), so they may shift slightly once recomputed in fp32.
+- **ECE cannot be compared.** `logs/ece_variants.py` (output `logs/ece_variants.out`) recomputes three definitions on the saved predictions:
+
+| ECE definition | All | Old | Young |
+|---|---|---|---|
+| HEAD `reg_ece` (unweighted mean over non-empty bins) | 0.49977 | 0.65404 | 0.33081 |
+| Original numpy `reg_ece` (empty bins = 0, top bin dropped) | 0.48153 | 0.62279 | 0.32681 |
+| Paper Eq. 2 as printed (Σ \|B_i\|/N · \|mean pred − mean target\|) | 0.01805 | 0.01153 | 0.02520 |
+
+  Eq. 2 is count-weighted, so it can never exceed MAE: either reading of a_i gives exactly MAE or ≤ MAE. The paper reports ECE > MAE
+  (0.04823 vs 0.03836, and 1.062 vs 0.043), so its ECE was not computed with Eq. 2 as printed. The code that produced it is not in the repo,
+  and the original `test.py` never reported ECE.
+
+Paper setup vs our run (from the paper text):
+- Paper: 128³ crops, flips plus intensity shift at p=0.1, 128³ sliding-window eval, batch 2, AdamW, loss weights 1 / 0.5 / 0.5, 1× A100, ~5 days.
+- Ours: 256³ full volume, no augmentation, global batch 2 (1 per GPU), AdamW plus cosine schedule, same loss weights, 15 h.
+- Paper split 708 / 88 / 88 volumes, 52 % older and 48 % younger, matches ours. The paper does not report montage accuracy or MSCR.
+
+### 7d. Code audit: original (`b689107`) vs HEAD vs paper
+This was a read-only audit by a subagent. A1 (BatchNorm default) and A2 (autocast) were spot-checked by hand.
+
+**Bugs**
+- **A1. Montage accuracy is exactly 50 % in every group.** For each test subject exactly one of the two montages is "correct", so the
+  classifier predicts from the head and ignores the montage.
+  - Cause (likely, not yet confirmed by a run): MONAI EfficientNet uses BatchNorm by default
+    (`norm=("batch", {"eps":1e-3,"momentum":0.01})`, `utils.py:151` uses the default). Training ran at batch 1 per GPU without SyncBN, so
+    train mode normalizes each sample on its own statistics, while eval uses running stats that mix both montages.
+  - The original code has the same issue (its default batch was 1). It does not affect the regression output, because SwinUNETR uses instance norm.
+  - The CE spikes in training fit this explanation (confidently wrong steps).
+  - Fix: confirm by evaluating with the BN layers of `model.montage` in train mode, or by recalibrating BN stats. Then retrain with
+    `nn.SyncBatchNorm.convert_sync_batchnorm` or EfficientNet `norm="instance"`/`"group"`.
+- **A2. SSIM is computed in bf16.** `test.py:69` wraps the whole loop in autocast, and MONAI `SSIMMetric` uses conv3d, which autocast casts to bf16.
+  MAE, MSE, ECE and MSCR are unaffected. Fix: compute the metrics outside autocast.
+- **A3. ECE definition.** Neither HEAD nor the original `reg_ece` is Eq. 2. HEAD includes the top bin and ignores empty bins, so it is ≥ the original.
+  Report all variants with labels (see 7c).
+
+**Departures that may matter**
+- **B1. The ECE loss dominates training.**
+  - It is an unweighted mean over 10 equal-width prediction bins, so a few hot-spot voxels (electrode/scalp, labels up to 14–32) control it.
+  - The per-voxel gradient is about 10⁴–10⁵× larger than L1's on those voxels.
+  - Training labels are **not** clipped at 3.0, while test labels are (same as the original). About 0.02–0.17 % of voxels are above 3.
+  - The original numpy ECE was a constant with no gradient, so it never trained the model. HEAD's differentiable version is a real change
+    in the objective, consistent with the paper's "backpropagate all losses".
+  - Options: a count-weighted, calibration-style term; consistent clipping; or the L_MAE-only ablation, which is nearly as good in the paper.
+- **B2. No augmentation.** Spatial augmentation is off by default (`-spatial_aug`), and the intensity shift is missing in both the original
+  (imported, never used) and HEAD. At 256³ the Old volumes get no random crop either.
+  - Add `RandShiftIntensity`. L/R flips are valid for F3-F4 (symmetric montage) but not for C3-Fp2 (it becomes C4-Fp1). AP/SI flips are never valid.
+- **B3.** 256³ instead of the paper's 128³ (deliberate). The crop on HCP 260×311×260 is valid and nothing is padded.
+- **B4.** The head is a single 1×1×1 conv (same as the original). Paper Fig. 1 shows 3×3×3 conv + BN + ReLU. Outputs can be negative.
+- **B5.** The optimizer differs from the original (Adam at constant 1e-3). This is documented in section 2. The paper only says AdamW.
+- **B6.** Global batch 2 = 1 per GPU. ECE is computed per volume rather than pooled over 2, and BN sees batch 1.
+  Correction made to section 5: the original default was batch 1; batch 2 comes from the paper.
+- **B7.** Sliding-window blending is `gaussian` instead of the original `constant` (small effect).
+- **B8.** `SSIMMetric` uses default `data_range=1.0`, while labels are 0–3 and SSIM covers the full volume including background
+  (same as the original). Only compare like with like.
+
+**Minor**
+- Logging:
+  - Logging is triggered by the global `it_num % 20`, but the sums reset each epoch, so the last 14 steps of every epoch are never logged.
+  - The train losses shown are rank 0 only.
+- Resume: does not save RNG state, and assumes the same GPU count.
+- `-spatial_aug` rot90 breaks collation for non-cubic crops.
+- `-batch_size` default changed from 1 to 2 (the sbatch overrides it to 1).
+- Val labels are unclipped and test labels are clipped, so val MAE 0.0387 and test MAE 0.0342 are not directly comparable.
+- Validation round-robin split gives rank 0 all F3F4 and rank 1 all C3Fp2. This is harmless for the all-reduced mean, but biased with `-limit_batches`.
+- Saved NIfTIs have the correct T1 affine but no copied header.
+- `test.py:78` runs an extra 256³ backbone pass just for the classifier.
+
+**Checked OK**
+- Architecture: SwinUNETR args and MONAI defaults are identical, and so is the EfficientNet config.
+- Montage injection is equivalent. The classifier gets the non-detached prediction, as in the paper. `predict()` matches `forward()`.
+- State-dict keys are unchanged.
+- CE logits/targets and montage convention are correct. L1 is identical to the original.
+- Data: label/T1 pairing, per-volume min-max, float16 T1 precision, and the padded-label fix are correct.
+- Old/Young grouping is 46/42. Label clip 3.0 is the same as the original.
+- DDP: `set_epoch`, `drop_last`, grad clipping after all-reduce, all-reduced validation, and rank-0 save of the unwrapped model are correct.
+- Resume restores model, optimizer, scheduler, scaler, epoch, best and iteration count.
+
+### 7e. Next steps (priority order)
+> **Status 2026-11-30:** 1–4 implemented (section 10). 1 is being re-run (job 53532390); 2–4 are in the 128³ runs A/B. 5: early stopping added (`-patience 15`); L_MAE-only ablation not run yet.
+
+1. Fix A2 (metrics outside autocast) and re-run the test. Fast, no retraining needed.
+2. Confirm A1 (BN), then retrain with SyncBN or instance/group norm in EfficientNet.
+3. Choose one ECE definition (train loss and reported metric), and clip labels consistently in train, val and test.
+4. Add intensity-shift augmentation, plus montage-valid flips (L/R for F3-F4 only).
+5. Optionally try early stopping or fewer epochs (best was epoch 48 of 120), and an L_MAE-only ablation.
+
+---
+
+## 8. ECE research: original code vs HEAD vs paper (2026-11-30)
+
+Sources: paper PDF text (Sec. 2.4, Eq. 1–2, Tables 1–2, Fig. 1), `git show b689107:utils.py`, HEAD `utils.py`.
+Scripts and outputs: `logs/ece_research/` (`ece_candidates.py/.out`, `empty_labels.py/.out`). SLURM jobs 53520927, 53521677.
+
+### 8a. What the paper says
+- Eq. 1: `L = 1.0·MAE + 0.5·CE + 0.5·ECE`, all backpropagated.
+- Eq. 2: `ECE = Σ_i |B_i|/N · |a_i − c_i|`, M bins. Text: "takes the residual differences between the predicted and target values,
+  then it bins them according to the ranges of the predicted values"; "we bin the prediction values and measure the residual error as a
+  measure of accuracy". M is not given. The weights are bin **counts** (|B_i|/N), not bin widths.
+- Fig. 1 head block: **3×3×3 Conv → BatchNorm → ReLU**, so the paper's output is non-negative.
+
+### 8b. What the code does
+| | Bin weights | Per-bin quantity | Empty bins | Top bin | Gradient |
+|---|---|---|---|---|---|
+| Paper Eq. 2 | count \|B_i\|/N | \|a_i − c_i\| | contribute 0 | included | yes ("backprop all") |
+| Original numpy `reg_ece` | bin width (all equal → plain mean) | mean \|pred − target\| | counted as 0 | dropped (`np.diff[:-1]`), max voxel excluded (`<`) | none; `np.abs` on a CUDA grad tensor raises, so this code cannot have produced the paper's training |
+| HEAD torch `reg_ece` | plain mean over non-empty bins | mean \|pred − target\| | ignored | included | yes |
+
+Neither code version implements Eq. 2. Both take an unweighted mean of per-bin MAE. The few top bins (electrode/scalp hot spots, a handful of voxels)
+then count as much as the bin holding ~90 % of the volume. This is why HEAD ECE is ~0.49 (14× MAE) and why the ECE loss (1–2) dominated training (B1).
+
+### 8c. Candidate definitions on the saved test predictions (`Models/best_model.pth`, labels clipped at 3, M=10, n=87)
+| Definition | All | Old | Young | Old < Young like the paper? |
+|---|---|---|---|---|
+| Paper | 0.04823 | 0.02821 | 0.07017 | yes |
+| HEAD (unweighted per-bin MAE) | 0.490 | 0.639 | 0.331 | **no** |
+| Unweighted per-bin \|bias\| | 0.300 | 0.416 | 0.177 | no |
+| **Eq. 2, a_i − c_i = mean pred − mean target (per-bin bias), full volume** | 0.0181 | 0.0114 | 0.0252 | **yes** (ratio 2.2 vs paper 2.5) |
+| Eq. 2 with mean \|residual\| per bin | = MAE exactly (0.0344) | | | |
+| Eq. 2 bias, label > 1e-6 voxels only | 0.0442 | 0.0432 | 0.0453 | no (flat) |
+| Fixed bins on [0, 3] | ≈ same as the full-range versions | | | |
+
+- No definition reproduces all of the paper's numbers. The count-weighted Eq. 2 can never exceed MAE on the same voxels, but the paper reports
+  ECE > MAE (0.048 vs 0.038), and 1.062 for L_MAE+L_CE. Those values look like an unweighted variant computed differently from the released code.
+  The paper's ECE numbers are therefore not reproducible from either the paper or the repo.
+- **Recommended:** Eq. 2 as printed with the standard regression-calibration reading: bin voxels by predicted value (M=10, equal width over
+  [min, max] pred), and use `Σ |B_i|/N · |mean(pred_i) − mean(target_i)|`. It matches the printed equation, gives the paper's Old < Young ordering,
+  is on the same scale as MAE (so as a loss it no longer swamps L1), and measures calibration (per-bin bias) rather than repeating MAE.
+  Keep the legacy value in the test log, labelled `ECE_legacy`, for comparison.
+
+### 8d. Other issues found
+- **Three labels are all zeros in the source data** (max 0, verified in the original NIfTIs; the other montage of each subject is fine):
+  Train `101915_F3F4` and `103111_C3Fp2`, Test `117166_C3Fp2`. These are failed ROAST runs. The two train samples teach "predict zero" and the
+  test sample distorts every test metric. Exclude them in `preprocess.py`/`TDCSDataset`, and report the test set as n=87.
+  `/orange/ruogu.fang/trials/ACT/tDCS_DT/tDCS_DT` is a **byte-identical copy** (same file list, all files `cmp`-equal; copied 2025-12-08 from
+  the 2025-12-01 `/blue` share; job 53523051, `logs/data_compare/`). It has the same 3 empty labels, so there is no complete version of these there.
+  The extra files on disk (Train J_C3Fp2 359 / T1 360 vs 354 ids) are not in the id lists and are unused.
+- **Negative predictions.** The 1×1×1 conv head has no activation: 34 % of voxels are predicted < 0 (min −0.24); for Old F3F4 it is ~70 %, mostly
+  background. The paper's head ends in ReLU (Fig. 1). Fix: add the paper's head (3×3×3 conv + norm + ReLU), or at least clamp the output at 0.
+  BatchNorm in the head at batch 1 has the same problem as A1, so use InstanceNorm there unless the batch is ≥ 2 per GPU with SyncBN.
+- Unchanged from 7d: A1 (montage accuracy 50 %, EfficientNet BN at batch 1), A2 (SSIM in bf16), labels clipped at 3 only at test time.
+
+---
+
+## 9. Why training went wrong: log and gradient diagnostics (2026-11-30)
+
+### 9a. Training-log trajectory (job 52782720, per-epoch means of the logged windows)
+| Epoch | L1 | CE mean / max | ECE mean (min–max) | 0.5·ECE / L1 |
+|---|---|---|---|---|
+| 2 | 0.363 | 0.67 / 1.95 | 0.77 | 1.1 |
+| 3–10 | 0.32 → 0.10 | **0.000** | 0.76 | 1.2–3.8 |
+| 20 | 0.0445 | 0.61 / 2.2 | 0.77 | 8.6 |
+| 48 (best) | 0.0414 | 0.42 / 2.2 | 0.79 | 9.5 |
+| 80 | 0.0433 | 0.45 / 1.7 | **1.50** (0.98–2.26) | 17 |
+| 120 | 0.0433 | 0.10 / 0.6 | 1.48 | 17 |
+- **The ECE loss is never minimised:** flat at ~0.76 for 60 epochs, then it doubles.
+- **Train L1 stalls at 0.043 from epoch 20 to 120** while lr is still ~1e-4. It is not overfitting (train L1 does not fall), yet val MAE gets worse after epoch 48.
+- CE is exactly 0 in epochs 3–10, then gets worse (0.3–0.9 mean, spikes to 2.8).
+
+### 9b. Per-term gradient norms (job 53523267, `logs/ece_research/grad_diag.py`, 8 real train samples, train mode, bf16, unclipped labels)
+Typical values (grad-clip threshold in train.py = 1.0):
+
+| | L1 | 0.5·CE | 0.5·ECE (HEAD) | 0.5·ECE (Eq. 2) | update scaled by clip |
+|---|---|---|---|---|---|
+| epoch 48 | 0.4–1.6 | ~0 on most samples, **146–474 on one** | 0.6–3.5 | 1.05–1.14 | ×0.28–1.0; **×0.002** on the CE spike |
+| epoch 120 | 0.6–1.2 | ~0, up to 1.5 | **1.0–24** | 1.1–1.2 | **×0.04–0.8** |
+
+- **HEAD ECE gradient is roughly orthogonal to L1** (cos −0.34…+0.33) and up to 25× larger. Clipping scales the summed gradient, so the update direction is mostly ECE and the effective L1 step shrinks to 4–20 %. This is why train L1 stalls.
+- **The ECE loss drives the output toward the hot spots:** predicted max grows from 1.2–4.5 (epoch 48) to **6.4–15.0 (epoch 120)**. Unclipped labels reach 23–124 at the electrodes, and the top ECE bins hold 20–200 voxels, yet each bin counts 1/10 of the loss. Bin edges move with pred min/max, so the objective keeps shifting (ECE goes up as pmax grows). The MAE cost of those overshoots is why val MAE drifts up after epoch 48.
+- **Eq. 2 (count-weighted bias) has a stable gradient (~1.1, about the size of L1's)**, so it would not dominate.
+- **This is a behaviour change introduced by the rework.** The original numpy `reg_ece` had no gradient (and could not run on CUDA), so the original repo effectively trained L1 + CE. HEAD made the unweighted ECE differentiable, and that loss is what destabilised training.
+- **CE / BatchNorm (confirms A1):** in train mode (BN on batch-1 statistics) the classifier is correct on 8/8 samples with CE ≈ 0. In eval mode, on the *same* output map, logits are erratic (e.g. [82, −28] for a C3Fp2 sample, [−0.55, 4.8] for an F3F4 sample), about 50 % correct. BN backprop at batch 1 also gives rare gradient spikes of 100–500 (the CE spikes in the log). Those steps are clipped to ×0.002, so they are effectively lost.
+
+### 9c. Fixes indicated
+> **Status 2026-11-30:** all four applied in code (uncommitted) and used in the 128³ runs; details in section 10c.
+
+1. ECE: switch to Eq. 2 (count-weighted per-bin bias) for both loss and metric, or drop it as a loss (the paper's L_MAE-only ablation is nearly as good).
+2. Clip training labels at 3.0 like test (or at least use the same value in train, val and test).
+3. EfficientNet `norm="instance"` (or SyncBN with batch ≥ 2/GPU). Head per Fig. 1 with ReLU, using InstanceNorm.
+4. Drop the 3 empty labels. Then early stopping or about 60 epochs.
+
+---
+
+## 10. Paper-comparison runs: 128³, fp32, two ECE variants (2026-11-30)
+
+### 10a. What the paper ran (Sec. 2.2 / 2.5 of the MICCAI PDF)
+- "crops images into 128 × 128 × 128 inputs … random data flips and intensity shifts both at a probability of 0.1. The validation
+  and testing are evaluated over the entire image inputs using 128 × 128 × 128 windows using a sliding window function."
+- 1 A100, ~5 days, batch size 2, AdamW. Fig. 1 head: "3x3x3Conv BatchNorm ReLU". ROAST failures were meant to be excluded.
+- Not stated: label clipping, number of epochs, early stopping, flip axes, number of ECE bins M.
+- So our 256³ full-volume setup (sections 5–7) is a departure from the paper. These runs go back to the paper's 128³ setup.
+- Sources used for the decisions in 10c: paper PDF https://papers.miccai.org/miccai-2024/paper/1533_paper.pdf ;
+  Group Normalization (Wu & He) https://arxiv.org/abs/1803.08494 ; No New-Net / nnU-Net https://arxiv.org/pdf/1809.10483 ;
+  normalization at limited batch size https://arxiv.org/pdf/2011.11559 ; ReLU output / dying ReLU https://arxiv.org/abs/2005.06195 ;
+  flips only preserve labels for symmetric targets https://arxiv.org/html/2407.08948v1 .
+
+### 10b. Decisions (user, 2026-11-30)
+- **ECE:** train two models that differ only in the ECE term:
+  - **A, `-ece legacy`:** exact torch port of the original numpy `reg_ece` (commit `b689107`): plain mean of |pred−target| over
+    the first 9 of 10 equal-width prediction bins, empty bins = 0, run under `no_grad`. Like the original, **it has no gradient**,
+    so A effectively trains L1 + 0.5·CE (what the original repo did). The value is still logged and added to the total.
+  - **B, `-ece eq2`:** paper Eq. 2, count-weighted per-bin bias `Σ |B_i|/N · |mean pred − mean target|`, differentiable,
+    weight 0.5. Its gradient is about the size of L1's (9b), so it should not dominate the way the HEAD unweighted ECE did.
+  - `-ece unweighted` (the HEAD loss that destabilised the 256³ run, section 9) is kept for reference only. `test.py` reports all three.
+- **Precision: fp32**, as in the original code (no autocast). At 128³ bs2 it costs ~18 % more time than bf16 (3b: 0.32 vs 0.27 s/it,
+  38.5 vs 20.5 GiB), so bf16 no longer pays for itself. `-amp none` now also turns matmul TF32 off (`train.py`), giving PyTorch defaults
+  (matmul fp32, cuDNN conv TF32) like the original. With bf16/fp16 AMP, TF32 stays on.
+- **Crop: 128³** random crops, batch 2, 1 GPU; validation/test with a 128³ sliding window over the full volume (paper setup).
+
+### 10c. Shared settings in both runs (the fixes from 9c)
+| Item | Original code | Now | Why |
+|---|---|---|---|
+| Output head (`-head conv3relu`) | 1×1×1 conv, no activation (34 % negative voxels) | 3×3×3 conv → ReLU | Paper Fig. 1. The norm layer is left out: with 1 output channel, Instance/BatchNorm rescale the whole E-field map per volume/batch and remove its absolute scale. `-head paper` (with BatchNorm) is available. |
+| Montage classifier norm (`-montage_norm instance`) | BatchNorm (accuracy 50 % in eval at batch 1, A1/9b) | InstanceNorm (affine) | Group Norm (Wu & He), nnU-Net: BN fails at batch 1–2. |
+| Label clip (`-label_clip 3`) | clip at 3 at test only | clip at 3 in train, val and test | Same target for training and scoring. |
+| Empty labels | used | `EXCLUDE` in `utils.py`: Train 101915_F3F4, 103111_C3Fp2; Test 117166_C3Fp2 (test n=87; `-include_empty` to keep) | Failed ROAST runs (8d). |
+| Augmentation (`-aug paper`) | flips on 3 axes + rot90 for both montages | L/R flip p=0.1 for F3-F4 only + intensity shift ±0.1 p=0.1 | Paper augmentation without flips that turn C3-Fp2 into C4-Fp1 (a montage not in the data). |
+| Stopping (`-patience 15`) | 120 epochs, best val MAE kept | max 120 epochs, best val MAE kept, early stop after 15 validations (30 epochs) without improvement | 256³ run peaked at epoch 48. |
+
+`test.py` reads head / montage_norm / roi / feature_size from the checkpoint, runs only the network forward under autocast
+(`-amp`, default bf16) and **all metrics in fp32** (fixes A2), and reports ECE_eq2 / ECE_legacy / ECE_unweighted, MSCR, accuracy and NegFrac.
+
+### 10d. Smoke test (job 53530455, 1× RTX PRO 6000, bf16, 40 steps + full val, both ECE variants + 5-sample test)
+- Both variants run end to end. 706 train / 88 val samples. Steady state ~0.35–0.46 s/it at bs2 (still warming up), val 47 s.
+- out>0 rises from 0.36 to 0.58 in 40 steps, so the ReLU head is not dead. NegFrac on test = 0.
+- ECE magnitudes on the loss: legacy ~0.7–0.8 (constant, no gradient), eq2 ~0.08–0.09.
+- Estimate for fp32: 353 steps × ~0.4 s ≈ 2.5 min/epoch + ~0.8 min val every 2 epochs → **≤ ~6 h for 120 epochs** per run, less with early stopping.
+
+### 10e. Re-test of the old 256³ model with fp32 metrics (fix A2)
+- Job 53530457 ran out of memory after 8 test samples (`Tried to allocate 36 GiB … 35 GiB reserved but unallocated` = fragmentation;
+  the new `-sw_batch_size 4` default also stacks 4 × 256³ windows). The first 8 samples looked normal (SSIM 0.73–0.85, montage accuracy
+  0 % on F3F4 / 100 % on C3Fp2: the BN problem, NegFrac 0.10–0.72).
+- Fix: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `slurm/test.sbatch` and `slurm/train128.sbatch`; `test.sbatch` now passes
+  `-sw_batch_size 1` (at 256³ there is only one window). Resubmitted as job 53532390 (forward bf16 as trained, metrics fp32, `-no_save`).
+
+### 10f. Submitted runs
+| Job | Run | Command | Output |
+|---|---|---|---|
+| 53532388 | A: original ECE (L1 + CE) | `sbatch --job-name=tdcs_p128_legacy slurm/train128.sbatch -ece legacy -save_path Models/p128_ece_legacy.pth` | `logs/tdcs_p128_legacy_53532388.out` |
+| 53532389 | B: Eq. 2 ECE | `sbatch --job-name=tdcs_p128_eq2 slurm/train128.sbatch -ece eq2 -save_path Models/p128_ece_eq2.pth` | `logs/tdcs_p128_eq2_53532389.out` |
+| 53532390 | re-test old 256³ model | `sbatch slurm/test.sbatch -no_save` | `logs/tdcs_test_53532390.out` |
+
+Each run: 1 RTX PRO 6000, 8 CPU, 64 GB (3 GPUs total while all three run). Resume a timed-out run with `-resume Models/<name>_last.pth`.
+Test after training (`test.sbatch` hard-codes `-x 256`; override): 
+`sbatch slurm/test.sbatch -x 128 -y 128 -z 128 -save_path Models/p128_ece_eq2.pth -results_path p128_ece_eq2` (same for legacy).
+
+### 10g. Why fp32 (Q&A, 2026-11-30)
+- **What did the original code use?** fp32. `git show b689107:train.py` / `test.py` have no `autocast`, `GradScaler`, `.half()` or bf16.
+  bf16 was introduced by the rework only because 256³ fp32 does not fit on any GPU here (3b).
+- **Which is better here?** fp32. At 128³ it fits easily (38.5 of 96 GiB) and is only ~18 % slower. bf16 has ~3 significant digits,
+  which already distorted SSIM (A2) and is a risk for small E-field errors (MAE ~0.03) and for the binned ECE. fp32 also removes one
+  difference from the paper/original setup.
+- TF32: the rework had set `torch.backends.cuda.matmul.allow_tf32 = True` unconditionally, so even `-amp none` ran the attention
+  matmuls in TF32 (10-bit mantissa). Now it is on only with AMP. cuDNN conv TF32 stays on (PyTorch default, as in the original).
+- The re-test of the old 256³ model (job 53532390) keeps the forward pass in bf16 (as trained; fp32 at 256³ would need ~2× the
+  activation memory) and computes the metrics in fp32.
+
+### 10h. Files changed for this section (all uncommitted, on top of `aa0a382`)
+- `utils.py`: `EXCLUDE` (3 empty labels), `label_clip`, `-aug paper` (`AUG_PROB`, `SHIFT_OFFSET`, `LR_AXIS`), `MultiModel(head=…, montage_norm=…)`,
+  `reg_ece_eq2` / `reg_ece_legacy` / `reg_ece_unweighted` in `ECE_FUNCS`, `create_test_dataloader(label_clip, exclude)`.
+- `train.py`: flags `-ece`, `-head`, `-montage_norm`, `-aug`, `-label_clip`, `-patience`; default crop 128³; `-sw_batch_size 4`;
+  model config saved in the checkpoint; TF32 matmul off with `-amp none`.
+- `test.py`: reads config from the checkpoint, forward under autocast, metrics in fp32, all three ECEs + NegFrac, `-limit`, `-include_empty`.
+- `slurm/train128.sbatch` (new): 128³, bs2, `-amp none`, 1 GPU, 3 days, `expandable_segments`.
+- `slurm/test.sbatch`: `expandable_segments`, `-sw_batch_size 1`.
+- `logs/ece_variants.py` (new): checks of the ECE ports against the original numpy code.
+- Backups of the pre-edit `utils.py`/`train.py`/`test.py` were in a session scratchpad that has since been cleared; use `git diff` instead.
+
+### 10i. Status and remaining steps (as of 2026-11-30, end of day)
+- Jobs 53532388 (A), 53532389 (B), 53532390 (re-test) submitted, pending on `hpg-rtx6000` (Priority). No results yet.
+- Monitor: `squeue -u $USER`; `grep -E 'Epoch \[|Early|Best' logs/tdcs_p128_*_5353238[89].out`.
+- When done:
+  1. Record the re-test (job 53532390) results next to 7b: fp32 SSIM vs the bf16 value 0.744, n=87.
+  2. Test A and B (commands in 10f; pass `-x 128 -y 128 -z 128` because `test.sbatch` hard-codes 256).
+  3. Results table: paper / old 256³ (fp32 metrics) / A legacy / B eq2, with MAE, MSE, SSIM, all three ECEs, MSCR, montage accuracy, NegFrac, best epoch.
+  4. Commit the code + notes.
+  5. Optional: L_MAE-only ablation (`-w_class 0 -w_ece 0`), and a 256³ run with the same fixes if the 128³ runs lose to the old 256³ model.
+
+| Model | MAE | MSE | SSIM | ECE_eq2 | ECE_legacy | MSCR | Acc | Best ep. |
+|---|---|---|---|---|---|---|---|---|
+| Paper (Table 1, full loss) | 0.0384 | 0.0275 | 0.7275 | | | | | |
+| Old 256³ (job 52782720), fp32 metrics, n=87 | 0.03437 | 0.02617 | 0.74305 | 0.01801 | 0.47351 | 0.06524 | 49.4 % | 48 |
+| A: 128³ legacy ECE (job 53650849), fp32, n=87 | 0.02971 | 0.02523 | 0.81431 | 0.01641 | 0.47315 | 0.06258 | 100 % | 112 |
+| B: 128³ Eq. 2 ECE (job 53650850), fp32, n=87 | 0.03143 | 0.02288 | 0.80102 | 0.00863 | 0.53376 | 0.05617 | 100 % | 108 |
+
+### 10j. Progress check (2026-11-30 12:07)
+**Re-test of the old 256³ model (job 53532390, 4 min, bf16 forward, fp32 metrics, n=87, empty test label excluded):**
+
+| Split | MAE | MSE | SSIM | ECE_eq2 | ECE_legacy | ECE_unweighted | MSCR | Acc | NegFrac |
+|---|---|---|---|---|---|---|---|---|---|
+| All (87) | 0.03437 | 0.02617 | 0.74305 | 0.01801 | 0.47351 | 0.49005 | 0.06524 | 49.4 % | 0.345 |
+| Old (45) | 0.02336 | 0.01784 | 0.80408 | 0.01132 | 0.61037 | 0.63876 | 0.07014 | 48.9 % | 0.434 |
+| Young (42) | 0.04616 | 0.03509 | 0.67767 | 0.02518 | 0.32688 | 0.33071 | 0.06000 | 50.0 % | 0.249 |
+
+- fp32 metrics barely change the 7b numbers (7b was n=88 incl. the empty label, bf16 metrics: MAE 0.0342 / MSE 0.0259 / SSIM 0.744).
+  So A2 (bf16 SSIM) was not material. The model still beats the paper (0.0384 / 0.0275 / 0.7275).
+- Montage accuracy 49.4 % in eval mode confirms A1 (BatchNorm at batch 1). 34 % of voxels are predicted negative (no output activation).
+
+**Runs A/B (started 11:57 on separate nodes):** 0.32 s/it fp32, ~112 s/epoch train + 109 s val every 2 epochs ≈ 2.8 min/epoch
+→ about 5.6 h for 120 epochs (≈ 17:30) unless early stopping fires.
+
+| Epoch 2 val MAE | A legacy | B eq2 |
+|---|---|---|
+| | 0.05692 | 0.05842 |
+
+**Warning, run A: the ReLU head is going quiet.** The share of output voxels > 0 (`out>0`) in A fell 0.60 → 0.31 → 0.12 → **0.06** over steps
+140–1280 (epoch 4), while B holds at 0.30–0.39. Labels are > 0 in 20–55 % of voxels (checked on 6 cached train labels), so A now
+predicts 0 for most of the head. A's train L1 is still close to B's (0.095 vs 0.091), because predicting 0 for a small field costs little L1.
+With a single-channel ReLU output, voxels with negative pre-activation get no gradient, so this can lock in (dying ReLU, see 10a
+reference 2005.06195). B's Eq. 2 term seems to keep the output positive. To check at the next look: if A's `out>0` stays ≲ 0.1 and its
+val MAE falls behind B's, the A/B comparison is confounded by the head. Options then: restart A (and, for fairness, B) with a softplus
+output head (not implemented yet; `-head conv1` exists but allows negative output).
+
+
+### 10k. Epoch-10 check (2026-11-30 12:26): run A recovered, both runs continue
+| Val MAE | ep 2 | ep 4 | ep 6 | ep 8 | ep 10 |
+|---|---|---|---|---|---|
+| A legacy | 0.05692 | | 0.04856 | 0.04770 | 0.04583 |
+| B eq2 | 0.05842 | | 0.04730 | 0.04589 | 0.04561 |
+- **A's `out>0` dip was transient:** 0.06 at step ~1280 (epoch 4) → 0.17–0.24 (epoch 9) → 0.30–0.45 at step 3560 (epoch 10), now in line
+  with B (0.28–0.38) and the 20–55 % label coverage. The ReLU head is not dead. Decision: **no restart, no softplus;** both keep the
+  ReLU head, so A vs B still differ only in the ECE term.
+- Val MAE is nearly identical (0.0458 vs 0.0456), both still improving. CE ≈ 0 in both since ~epoch 4 (the InstanceNorm classifier learns
+  the montage; eval-mode accuracy will be checked at test time).
+- Still well above the old 256³ model's test MAE (0.034) at epoch 10; the old run's best was epoch 48. ETA for 120 epochs ≈ 17:30.
+
+### 10l. Epoch-38 check (2026-11-30 13:43): both runs healthy, A ahead
+| Val MAE | ep 18 | ep 20 | ep 24 | ep 28 | ep 32 | ep 34 | ep 36 | ep 38 | best |
+|---|---|---|---|---|---|---|---|---|---|
+| A legacy | 0.03587 | 0.03450 | 0.03342 | 0.03278 | 0.03235 | 0.03278 | 0.03216 | 0.03233 | **0.03216** (ep 36) |
+| B eq2 | 0.03549 | 0.03515 | 0.03668 | 0.03569 | 0.03433 | 0.03385 | 0.03493 | 0.03517 | 0.03385 (ep 34) |
+- Both dropped sharply at epoch 18. A improves steadily; B is noisier (4 non-improving checks at ep 22–28) and ~0.002 behind.
+- No NaN/errors. `out>0` is 0.62–0.75 in both. **Not leakage:** `out>0` is measured on random 128³ train crops, which are mostly head;
+  label>0 in such crops is 0.68 on average (p10 0.38, p90 0.96; 10 cached train labels × 20 crops) vs 0.35 over full 256³ volumes.
+  The earlier "20–55 %" reference was full-volume coverage, so the comparison was not like-for-like.
+- Original code (commit 4551944) never zeroed small outputs: 1×1×1 conv head with no activation, no threshold, no brain mask; raw
+  output was used for metrics and saved. Labels were only clipped from above (ThresholdIntensityd at 3.0). The old 256³ model
+  (conv1 head) predicts 34.5 % of test voxels negative (10j NegFrac); the current ReLU head is the only thing producing exact zeros.
+- Pace unchanged (~2.7 min/epoch) → 120 epochs ≈ 17:20 unless early stopping fires (patience 15 val checks = 30 epochs).
+
+### 10k. Training finished; tests submitted (2026-12-01)
+- A (53532388) and B (53532389) both COMPLETED, 5.5 h each, ran all 120 epochs (early stopping never fired).
+  - A legacy: best val MAE 0.02989 at epoch 112. B eq2: best val MAE 0.03153 at epoch 108.
+  - Final train step: A L1 0.0530 / ECE 0.370 (no grad); B L1 0.0565 / ECE 0.018. CE 0.0000 in both; out>0 ≈ 0.68–0.69.
+- Test jobs (fp32 forward `-amp none`, `-sw_batch_size 4`, 128³ sliding window):
+  - 53650849 `tdcs_test_p128_legacy` → `Results/p128_ece_legacy`, `logs/tdcs_test_p128_legacy_53650849.out`
+  - 53650850 `tdcs_test_p128_eq2` → `Results/p128_ece_eq2`, `logs/tdcs_test_p128_eq2_53650850.out`
+- Test results (filled into the 10i table). Old/Young split: A MAE 0.01825/0.04197, SSIM 0.8923/0.7307; B MAE 0.01959/0.04411,
+  SSIM 0.8832/0.7130. Montage accuracy 100 % and NegFrac 0 for both (InstanceNorm + ReLU head fixes confirmed).
+  A beats B on MAE/SSIM; B wins on MSE, ECE_eq2 (≈half) and MSCR. Both beat the paper and the old 256³ model on MAE, MSE and SSIM.
+
+### 10l. Full comparison with the paper (Tables 1 and 2), test n=87 (Old 45 / Young 42)
+| Group | Model | MAE | MSE | SSIM | ECE (paper) / ECE_eq2 (ours) |
+|---|---|---|---|---|---|
+| All | Paper (Table 1) | 0.03836 | 0.02754 | 0.7275 | 0.04823 |
+| All | Old 256³ | 0.03437 | 0.02617 | 0.7431 | 0.01801 |
+| All | A legacy | **0.02971** | 0.02523 | **0.8143** | 0.01641 |
+| All | B eq2 | 0.03143 | **0.02288** | 0.8010 | **0.00863** |
+| Old | Paper (Table 2) | 0.02408 | 0.01885 | 0.8208 | 0.02821 |
+| Old | Old 256³ | 0.02336 | 0.01784 | 0.8041 | 0.01132 |
+| Old | A legacy | **0.01825** | 0.01677 | **0.8923** | 0.00931 |
+| Old | B eq2 | 0.01959 | **0.01511** | 0.8832 | **0.00478** |
+| Young (HCP) | Paper (Table 2) | 0.05401 | 0.03706 | 0.6254 | 0.07017 |
+| Young (HCP) | Old 256³ | 0.04616 | 0.03509 | 0.6777 | 0.02518 |
+| Young (HCP) | A legacy | **0.04197** | 0.03430 | **0.7307** | 0.02401 |
+| Young (HCP) | B eq2 | 0.04411 | **0.03120** | 0.7130 | **0.01276** |
+- A and B beat the paper on MAE, MSE and SSIM in all three groups. Old-group SSIM (the one metric the old 256³ model lost, 0.804 vs 0.821) is now 0.89.
+- ECE is not comparable (8c): the paper's ECE exceeds MAE, which Eq. 2 as printed cannot. Our ECE_eq2 keeps the paper's Old < Young ordering.
+
+### 10m. Defaults changed (2026-12-01)
+- `train.py -ece` default is now `legacy` (A: best test MAE/SSIM). `eq2` and `unweighted` remain available.
+- `slurm/test.sbatch` now defaults to `Models/p128_ece_legacy.pth`, 128³ window, `-sw_batch_size 4`, `-amp none`. Old 256³ model command is in its header.

@@ -14,15 +14,17 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from monai.inferers import SlidingWindowInferer
 
 #Load Custom
-from utils import create_dataloaders, MultiModel, reg_ece
+from utils import create_dataloaders, MultiModel, ECE_FUNCS
 
 
 def get_args():
     parser = argparse.ArgumentParser()
     # --- original arguments (same names) ---
-    parser.add_argument('-x', type=int, default=256, help='crop size, axis 0 (must be divisible by 32)')
-    parser.add_argument('-y', type=int, default=256, help='crop size, axis 1')
-    parser.add_argument('-z', type=int, default=256, help='crop size, axis 2')
+    # Defaults follow the paper (Sec. 2.2, 2.5): 128^3 random crops, 128^3 sliding-window val, batch 2.
+    # The first run (NOTES 5-7) used -x 256 -y 256 -z 256 -batch_size 1 on 2 GPUs.
+    parser.add_argument('-x', type=int, default=128, help='crop size, axis 0 (must be divisible by 32)')
+    parser.add_argument('-y', type=int, default=128, help='crop size, axis 1')
+    parser.add_argument('-z', type=int, default=128, help='crop size, axis 2')
     parser.add_argument('-batch_size', type=int, default=2, help='batch size per GPU')
     parser.add_argument('-root_dir', type=str, default='cache', help='cache directory written by preprocess.py')
     parser.add_argument('-in_channels_img', type=int, default=1)
@@ -33,6 +35,15 @@ def get_args():
     # --- loss weights (original: L1 + .5*CE + .5*ECE) ---
     parser.add_argument('-w_class', type=float, default=0.5)
     parser.add_argument('-w_ece', type=float, default=0.5)
+    parser.add_argument('-ece', choices=['eq2', 'legacy', 'unweighted'], default='legacy',
+                        help='legacy (default): original numpy reg_ece ported as-is (no gradient = L1+CE training; best test MAE/SSIM, NOTES 10l); '
+                             'eq2: paper Eq. 2, count-weighted per-bin bias (differentiable); '
+                             'unweighted: first 256^3 run (dominated the gradients, NOTES 9)')
+    # --- model ---
+    parser.add_argument('-head', choices=['conv1', 'conv3relu', 'paper'], default='conv3relu',
+                        help='conv1 = original 1x1x1 conv; conv3relu = 3x3x3 conv + ReLU; paper = conv + BN + ReLU')
+    parser.add_argument('-montage_norm', choices=['batch', 'instance', 'group'], default='instance',
+                        help='EfficientNet norm (original: batch, which breaks at batch 1-2, NOTES 9b)')
     # --- optimisation ---
     parser.add_argument('-lr', type=float, default=1e-4, help='original used Adam 1e-3')
     parser.add_argument('-weight_decay', type=float, default=1e-5)
@@ -46,10 +57,15 @@ def get_args():
     # --- data ---
     parser.add_argument('-num_workers', type=int, default=8)
     parser.add_argument('-spatial_aug', action='store_true',
-                        help='original random flips/rot90 (note: L/R flip changes the montage)')
+                        help='original random flips/rot90 on all axes (mislabels C3-Fp2; reference only)')
+    parser.add_argument('-aug', choices=['none', 'paper'], default='paper',
+                        help='paper: intensity shift p=0.1 + L/R flip p=0.1 for F3-F4 only')
+    parser.add_argument('-label_clip', type=float, default=3.0, help='clip train/val labels (test uses 3.0); <=0 = off')
+    parser.add_argument('-patience', type=int, default=15,
+                        help='early stop after this many validations without val-MAE improvement (0 = off)')
     # --- validation / logging ---
     parser.add_argument('-val_every', type=int, default=2, help='validate every N epochs')
-    parser.add_argument('-sw_batch_size', type=int, default=2)
+    parser.add_argument('-sw_batch_size', type=int, default=4)
     parser.add_argument('-overlap', type=float, default=0.25)
     parser.add_argument('-log_every', type=int, default=20)
     parser.add_argument('-resume', type=str, default=None, help='path to a last-checkpoint to resume from')
@@ -93,7 +109,8 @@ def main():
     torch.manual_seed(args.seed + rank)  # different crops per rank; DDP broadcasts rank-0 weights anyway
     device = torch.device(f'cuda:{local_rank}' if torch.cuda.is_available() else 'cpu')
     torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+    # TF32 matmuls only with AMP. With -amp none, keep PyTorch defaults (matmul fp32, conv TF32) like the original code.
+    torch.backends.cuda.matmul.allow_tf32 = args.amp != 'none'
     torch.backends.cudnn.allow_tf32 = True
 
     amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'none': None}[args.amp]
@@ -103,15 +120,21 @@ def main():
     log('Loading Data...')
     train_loader, val_loader = create_dataloaders(args.batch_size, args.root_dir, args.x, args.y, args.z,
                                                   num_workers=args.num_workers, spatial_aug=args.spatial_aug,
-                                                  rank=rank, world_size=world_size)
+                                                  rank=rank, world_size=world_size, aug=args.aug,
+                                                  label_clip=args.label_clip if args.label_clip > 0 else None)
     log(f'  train samples: {len(train_loader.dataset)}  val samples/rank: {len(val_loader.dataset)}  '
         f'GPUs: {world_size}  global batch: {args.batch_size * world_size}')
 
     log('Define Model...')
     model = MultiModel(args.in_channels_img, args.in_channels_vector, args.out_channels, args.x, args.y, args.z,
                        feature_size=args.feature_size, use_checkpoint=args.use_checkpoint,
-                       use_flash_attention=args.flash_attention).to(device)
+                       use_flash_attention=args.flash_attention, head=args.head,
+                       montage_norm=args.montage_norm).to(device)
     log(f'  parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+    log(f'  config: roi {args.x}x{args.y}x{args.z}, head {args.head}, montage_norm {args.montage_norm}, '
+        f'ECE {args.ece} (w {args.w_ece}), CE w {args.w_class}, aug {args.aug}, label_clip {args.label_clip}, '
+        f'patience {args.patience}')
+    ece_fn = ECE_FUNCS[args.ece]
 
     inferer = SlidingWindowInferer(roi_size=(args.x, args.y, args.z), sw_batch_size=args.sw_batch_size,
                                    overlap=args.overlap, mode='gaussian')
@@ -128,7 +151,7 @@ def main():
 
     os.makedirs(os.path.dirname(args.save_path) or '.', exist_ok=True)
     last_path = os.path.splitext(args.save_path)[0] + '_last.pth'
-    start_epoch, best_mae, best_epoch, it_num = 0, float('inf'), -1, 0
+    start_epoch, best_mae, best_epoch, it_num, bad_vals = 0, float('inf'), -1, 0, 0
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt['model'])
@@ -136,6 +159,7 @@ def main():
         sched.load_state_dict(ckpt['scheduler'])
         scaler.load_state_dict(ckpt['scaler'])
         start_epoch, best_mae, best_epoch, it_num = ckpt['epoch'] + 1, ckpt['best_mae'], ckpt['best_epoch'], ckpt['it']
+        bad_vals = ckpt.get('bad_vals', 0)
         log(f'Resumed from {args.resume} at epoch {start_epoch}')
 
     train_model = DDP(model, device_ids=[local_rank]) if distributed else model
@@ -147,7 +171,7 @@ def main():
         if distributed:
             train_loader.sampler.set_epoch(epoch)
         train_model.train()
-        sums = torch.zeros(4, device=device)  # loss1, loss2, loss3, total - accumulated on GPU (no per-step sync)
+        sums = torch.zeros(5, device=device)  # L1, CE, ECE, total, frac(output>0) - accumulated on GPU (no per-step sync)
         n_log, t_data, t_epoch = 0, 0.0, time.time()
         t_last = time.time()
         for i, batch in enumerate(train_loader):
@@ -164,7 +188,7 @@ def main():
             output = output.float()
             loss1 = criterion1(output, label)
             loss2 = criterion2(output_class.float(), vector_label)
-            loss3 = reg_ece(output, label)
+            loss3 = ece_fn(output, label)
             loss = loss1 + args.w_class * loss2 + args.w_ece * loss3
 
             optimizer.zero_grad(set_to_none=True)
@@ -176,14 +200,17 @@ def main():
             scaler.update()
             sched.step()
 
-            sums += torch.stack([loss1.detach(), loss2.detach(), loss3.detach(), loss.detach()])
+            sums += torch.stack([loss1.detach(), loss2.detach(), loss3.detach(), loss.detach(),
+                                 (output.detach() > 0).float().mean()])
             n_log += 1
             it_num += 1
-            if it_num % args.log_every == 0:
-                l1, l2, l3, lt = (sums / n_log).tolist()
+            last_step = i + 1 == steps_per_epoch
+            if it_num % args.log_every == 0 or last_step:  # also flush the tail of each epoch
+                l1, l2, l3, lt, pos = (sums / n_log).tolist()
                 dt = time.time() - t_epoch
                 log(f'Epoch {epoch + 1} iter {i + 1}/{steps_per_epoch} (global {it_num}) | '
-                      f'L1 {l1:.4f} CE {l2:.4f} ECE {l3:.4f} total {lt:.4f} | lr {sched.get_last_lr()[0]:.2e} | '
+                      f'L1 {l1:.4f} CE {l2:.4f} ECE {l3:.4f} total {lt:.4f} | out>0 {pos:.3f} | '
+                      f'lr {sched.get_last_lr()[0]:.2e} | '
                       f'{dt / (i + 1):.2f}s/it (data wait {t_data / (i + 1):.2f}s/it)')
                 sums.zero_()
                 n_log = 0
@@ -196,16 +223,22 @@ def main():
                                  distributed=distributed)
             msg += f', val MAE: {avg_mae:.5f} ({time.time() - t_val:.0f}s)'
             if avg_mae < best_mae:
-                best_mae, best_epoch = avg_mae, epoch
+                best_mae, best_epoch, bad_vals = avg_mae, epoch, 0
                 if is_main:
                     torch.save(model.state_dict(), args.save_path)
                 msg += ' -> saved best'
+            else:
+                bad_vals += 1  # avg_mae is all-reduced, so every rank takes the same decision
+                msg += f' (no improvement {bad_vals}/{args.patience or "-"})'
         log(msg)
 
         if is_main:
             torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'scheduler': sched.state_dict(),
                         'scaler': scaler.state_dict(), 'epoch': epoch, 'best_mae': best_mae, 'best_epoch': best_epoch,
-                        'it': it_num, 'args': vars(args)}, last_path)
+                        'it': it_num, 'bad_vals': bad_vals, 'args': vars(args)}, last_path)
+        if args.patience > 0 and bad_vals >= args.patience:
+            log(f'Early stopping: no val-MAE improvement in {args.patience} validations')
+            break
 
     log(f'Best model achieved at Epoch {best_epoch + 1}, Best MAE: {best_mae}')
     if distributed:

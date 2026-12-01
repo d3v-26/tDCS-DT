@@ -14,7 +14,7 @@ from monai.inferers import SlidingWindowInferer
 from monai.metrics import SSIMMetric
 
 #Load Custom
-from utils import create_test_dataloader, MultiModel, reg_ece, mscr_loss
+from utils import create_test_dataloader, MultiModel, ECE_FUNCS, mscr_loss
 
 
 def center_crop(t, roi):
@@ -27,34 +27,52 @@ def center_crop(t, roi):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('-x', type=int, default=256)
-    parser.add_argument('-y', type=int, default=256)
-    parser.add_argument('-z', type=int, default=256)
+    # Model/ROI settings default to the ones stored in <save_path stem>_last.pth (written by train.py);
+    # explicit flags override them. Fallbacks (no checkpoint args) = the first 256^3 run.
+    parser.add_argument('-x', type=int, default=None)
+    parser.add_argument('-y', type=int, default=None)
+    parser.add_argument('-z', type=int, default=None)
+    parser.add_argument('-head', choices=['conv1', 'conv3relu', 'paper'], default=None)
+    parser.add_argument('-montage_norm', choices=['batch', 'instance', 'group'], default=None)
     parser.add_argument('-root_dir', type=str, default='cache', help='cache directory written by preprocess.py')
     parser.add_argument('-in_channels_img', type=int, default=1)
     parser.add_argument('-in_channels_vector', type=int, default=2)
     parser.add_argument('-out_channels', type=int, default=1)
-    parser.add_argument('-feature_size', type=int, default=24)
+    parser.add_argument('-feature_size', type=int, default=None)
     parser.add_argument('-flash_attention', action='store_true')
     parser.add_argument('-save_path', type=str, default='Models/best_model.pth', help='trained model (state_dict)')
     parser.add_argument('-results_path', type=str, default='best_model', help='sub-folder of Results/')
-    parser.add_argument('-sw_batch_size', type=int, default=2)
+    parser.add_argument('-sw_batch_size', type=int, default=4)
     parser.add_argument('-overlap', type=float, default=0.25)
     parser.add_argument('-label_clip', type=float, default=3.0, help='clip labels above this (as in original test)')
     parser.add_argument('-amp', choices=['bf16', 'fp16', 'none'], default='bf16')
     parser.add_argument('-no_save', action='store_true', help='do not write prediction NIfTIs')
+    parser.add_argument('-limit', type=int, default=None, help='debug: evaluate only the first N test samples')
+    parser.add_argument('-include_empty', action='store_true',
+                        help='keep the all-zero test label 117166_C3Fp2 (n=88, as in NOTES 7b)')
     args = parser.parse_args()
+
+    fallback = {'x': 256, 'y': 256, 'z': 256, 'head': 'conv1', 'montage_norm': 'batch', 'feature_size': 24}
+    last = os.path.splitext(args.save_path)[0] + '_last.pth'
+    train_args = torch.load(last, map_location='cpu', weights_only=False).get('args', {}) if os.path.exists(last) else {}
+    for k, v in fallback.items():
+        if getattr(args, k) is None:
+            setattr(args, k, train_args.get(k, v))
+    print(f'Config: roi {args.x}x{args.y}x{args.z}, head {args.head}, montage_norm {args.montage_norm}, '
+          f'feature_size {args.feature_size} (from {last if train_args else "defaults"}); '
+          f'model forward in {args.amp}, metrics in fp32', flush=True)
 
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     amp_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'none': None}[args.amp]
     roi = (args.x, args.y, args.z)
 
     print('Loading Data...', flush=True)
-    test_loader = create_test_dataloader(args.root_dir)
+    test_loader = create_test_dataloader(args.root_dir, label_clip=args.label_clip, exclude=not args.include_empty)
 
     print('Define Model...', flush=True)
     model = MultiModel(args.in_channels_img, args.in_channels_vector, args.out_channels, *roi,
-                       feature_size=args.feature_size, use_flash_attention=args.flash_attention).to(device)
+                       feature_size=args.feature_size, use_flash_attention=args.flash_attention,
+                       head=args.head, montage_norm=args.montage_norm).to(device)
     model.load_state_dict(torch.load(args.save_path, map_location=device))
     model.eval()
 
@@ -65,25 +83,33 @@ def main():
     os.makedirs(results_dir, exist_ok=True)
 
     # group 'old' = 256^3 in-house scans, 'young' = 260x311x260 HCP scans (same split as original script)
+    autocast = lambda: torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
     metrics = defaultdict(lambda: defaultdict(float))
-    with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        for batch in test_loader:
+    with torch.no_grad():
+        for i, batch in enumerate(test_loader):
+            if args.limit is not None and i >= args.limit:
+                break
             input_data = batch['input_data'].to(device).float()
             vector = batch['vector'].to(device)
-            label = batch['label'].to(device).clamp(max=args.label_clip)
+            label = batch['label'].to(device).float()  # clipped at label_clip by the dataset
             vector_label = batch['montage'].to(device)
             name = batch['Name'][0]
 
-            output = inferer(inputs=input_data, network=lambda x: model.predict(x, vector)).float()
-            output_class = model(center_crop(input_data, roi), vector)[1].argmax(dim=1)
+            with autocast():  # network forward only; metrics below run in fp32 (SSIM's conv3d was bf16 before)
+                output = inferer(inputs=input_data, network=lambda x: model.predict(x, vector))
+                output_class = model(center_crop(input_data, roi), vector)[1].argmax(dim=1)
+            output = output.float()
 
             m = {
                 'MAE': torch.abs(output - label).mean().item(),
                 'MSE': ((output - label) ** 2).mean().item(),
                 'SSIM': ssim(output, label).mean().item(),
-                'ECE': reg_ece(output, label).item(),
+                'ECE_eq2': ECE_FUNCS['eq2'](output, label).item(),
+                'ECE_legacy': ECE_FUNCS['legacy'](output, label).item(),
+                'ECE_unweighted': ECE_FUNCS['unweighted'](output, label).item(),
                 'MSCR': mscr_loss(output, label).item(),
                 'Accuracy': 100.0 * (output_class == vector_label).float().item(),
+                'NegFrac': (output < 0).float().mean().item(),
             }
             group = 'Old' if batch['shape'][0][1].item() == 256 else 'Young'
             for g in ('All', group):

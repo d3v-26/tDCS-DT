@@ -22,6 +22,15 @@ from monai.networks.nets import SwinUNETR, EfficientNet
 
 MONTAGES = ('F3F4', 'C3Fp2')
 
+# (subject, montage) pairs whose label is all zeros in the source data (failed ROAST runs; verified in the original
+# NIfTIs and in the byte-identical /orange copy, NOTES 8d). They are dropped from every split.
+EXCLUDE = {('101915', 'F3F4'), ('103111', 'C3Fp2'), ('117166', 'C3Fp2')}
+
+# Paper (Sec. 2.2): "random data flips and intensity shifts both at a probability of 0.1".
+AUG_PROB = 0.1
+SHIFT_OFFSET = 0.1   # max |shift| of the [0, 1] T1 (MONAI RandShiftIntensity offsets, as in the SwinUNETR tutorials)
+LR_AXIS = 0          # all cached volumes are LAS or RAS, so axis 0 is left/right
+
 
 def load_ids(cache_dir, split):
     path = os.path.join(cache_dir, split, 'ids.npy')
@@ -31,13 +40,21 @@ def load_ids(cache_dir, split):
 
 
 class TDCSDataset(Dataset):
-    def __init__(self, cache_dir, split, roi_size=None, train=False, spatial_aug=False, ids=None):
+    def __init__(self, cache_dir, split, roi_size=None, train=False, spatial_aug=False, ids=None,
+                 aug='none', label_clip=None, exclude=True):
+        """aug: 'none' | 'paper' (training only). 'paper' = intensity shift p=0.1 on every sample, plus a left/right
+        flip p=0.1 for F3-F4 only (an L/R flip turns C3-Fp2 into C4-Fp1, a montage not in the data).
+        spatial_aug: the original pipeline's flips on all 3 axes + rot90 (mislabels data, kept only for reference).
+        label_clip: clip labels at this value (None = no clipping)."""
         self.dir = os.path.join(cache_dir, split)
         self.ids = ids if ids is not None else load_ids(cache_dir, split)
-        self.items = [(sid, m) for sid in self.ids for m in range(len(MONTAGES))]
+        self.items = [(sid, m) for sid in self.ids for m in range(len(MONTAGES))
+                      if not (exclude and (sid, MONTAGES[m]) in EXCLUDE)]
         self.roi_size = tuple(roi_size) if roi_size is not None else None
         self.train = train
         self.spatial_aug = spatial_aug
+        self.aug = aug
+        self.label_clip = label_clip
 
     def __len__(self):
         return len(self.items)
@@ -80,10 +97,22 @@ class TDCSDataset(Dataset):
                 k = np.random.randint(1, 4)
                 t1, label = np.rot90(t1, k, axes=(0, 1)), np.rot90(label, k, axes=(0, 1))
 
+        if self.train and self.aug == 'paper':
+            # F3-F4 is mirror-symmetric: the mirrored head with F4-F3 has the same |J| as F3-F4 (polarity
+            # reversal only flips the sign of J), so the flipped pair is a valid F3-F4 sample.
+            if MONTAGES[m] == 'F3F4' and np.random.rand() < AUG_PROB:
+                t1, label = np.flip(t1, LR_AXIS), np.flip(label, LR_AXIS)
+            if np.random.rand() < AUG_PROB:
+                # shift in float32, cast back so every sample in a batch has the same dtype (float16 cache)
+                t1 = (t1.astype(np.float32) + np.random.uniform(-SHIFT_OFFSET, SHIFT_OFFSET)).astype(t1.dtype)
+
+        if self.label_clip is not None:
+            label = np.minimum(label, self.label_clip)
+
         vector = torch.zeros(len(MONTAGES), 1)
         vector[m, 0] = 1.0
         return {
-            'input_data': torch.from_numpy(np.ascontiguousarray(t1)).unsqueeze(0),        # float16, [0,1]
+            'input_data': torch.from_numpy(np.ascontiguousarray(t1)).unsqueeze(0),        # float16, [0,1] (+/- shift)
             'label': torch.from_numpy(np.ascontiguousarray(label)).float().unsqueeze(0),
             'vector': vector,
             'montage': m,
@@ -99,12 +128,14 @@ def _loader(dataset, batch_size, shuffle, num_workers, drop_last=False, sampler=
                       persistent_workers=num_workers > 0, prefetch_factor=4 if num_workers > 0 else None)
 
 
-def create_dataloaders(batch_size, cache_dir, x, y, z, num_workers=8, spatial_aug=False, rank=0, world_size=1):
+def create_dataloaders(batch_size, cache_dir, x, y, z, num_workers=8, spatial_aug=False, rank=0, world_size=1,
+                       aug='none', label_clip=None):
     """batch_size is per GPU. With world_size > 1 the training set is sharded with a DistributedSampler and the
     validation set is split round-robin across ranks (each rank evaluates a disjoint subset)."""
-    train_ds = TDCSDataset(cache_dir, 'Train', roi_size=(x, y, z), train=True, spatial_aug=spatial_aug)
+    train_ds = TDCSDataset(cache_dir, 'Train', roi_size=(x, y, z), train=True, spatial_aug=spatial_aug, aug=aug,
+                           label_clip=label_clip)
     # Validation runs on the full volume with a sliding window (shapes differ -> batch size 1).
-    val_ds = TDCSDataset(cache_dir, 'Val', roi_size=None, train=False)
+    val_ds = TDCSDataset(cache_dir, 'Val', roi_size=None, train=False, label_clip=label_clip)
     if world_size > 1:
         sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
         train_loader = _loader(train_ds, batch_size, False, num_workers, drop_last=True, sampler=sampler)
@@ -115,8 +146,9 @@ def create_dataloaders(batch_size, cache_dir, x, y, z, num_workers=8, spatial_au
     return train_loader, val_loader
 
 
-def create_test_dataloader(cache_dir, num_workers=4):
-    return _loader(TDCSDataset(cache_dir, 'Test', roi_size=None, train=False), 1, False, num_workers)
+def create_test_dataloader(cache_dir, num_workers=4, label_clip=3.0, exclude=True):
+    return _loader(TDCSDataset(cache_dir, 'Test', roi_size=None, train=False, label_clip=label_clip, exclude=exclude),
+                   1, False, num_workers)
 
 ##########################################################################################################################
 
@@ -125,7 +157,11 @@ def create_test_dataloader(cache_dir, num_workers=4):
 
 class MultiModel(nn.Module):
     def __init__(self, in_channels_img, in_channels_vector, out_channels, x, y, z,
-                 feature_size=24, use_checkpoint=False, use_flash_attention=False):
+                 feature_size=24, use_checkpoint=False, use_flash_attention=False, head='conv1', montage_norm='batch'):
+        """head: 'conv1'     1x1x1 conv, no activation (original code; outputs can be negative)
+                 'conv3relu' 3x3x3 conv -> ReLU (paper Fig. 1 without the norm layer, see NOTES 10)
+                 'paper'     3x3x3 conv -> BatchNorm -> ReLU (paper Fig. 1 exactly)
+           montage_norm: 'batch' (MONAI default = original) | 'instance' | 'group' for the EfficientNet classifier."""
         super(MultiModel, self).__init__()
         kw = dict(in_channels=in_channels_img, out_channels=out_channels, spatial_dims=3,
                   feature_size=feature_size, use_checkpoint=use_checkpoint)
@@ -137,7 +173,15 @@ class MultiModel(nn.Module):
             kw['use_flash_attention'] = True
         self.backbone = SwinUNETR(**kw)
 
-        self.head = nn.Conv3d(out_channels + in_channels_vector, 1, kernel_size=1)
+        c_in = out_channels + in_channels_vector
+        if head == 'conv1':
+            self.head = nn.Conv3d(c_in, 1, kernel_size=1)
+        elif head == 'conv3relu':
+            self.head = nn.Sequential(nn.Conv3d(c_in, 1, kernel_size=3, padding=1), nn.ReLU())
+        elif head == 'paper':
+            self.head = nn.Sequential(nn.Conv3d(c_in, 1, kernel_size=3, padding=1), nn.BatchNorm3d(1), nn.ReLU())
+        else:
+            raise ValueError(f'unknown head {head}')
 
         blocks_args_str = [
             "r1_k3_s11_e1_i32_o16_se0.25",
@@ -148,7 +192,11 @@ class MultiModel(nn.Module):
             "r4_k5_s22_e6_i112_o192_se0.25",
             "r4_k5_s22_e6_i192_o320_se0.25",
         ]
-        self.montage = EfficientNet(blocks_args_str, num_classes=2, image_size=x, spatial_dims=3, in_channels=1)
+        norm = {'batch': ('batch', {'eps': 1e-3, 'momentum': 0.01}),   # MONAI default (original)
+                'instance': ('instance', {'affine': True}),
+                'group': ('group', {'num_groups': 8})}[montage_norm]
+        self.montage = EfficientNet(blocks_args_str, num_classes=2, image_size=x, spatial_dims=3, in_channels=1,
+                                    norm=norm)
 
     def predict(self, x_img, x_vector):
         """E-field map only (no montage classifier) - used for sliding-window inference."""
@@ -183,24 +231,69 @@ def mscr_loss(output, label, device=None, eps=1e-6):
     return ((output - label)[mask] ** 2).sum() / n
 
 
-def reg_ece(predictions, targets, num_bins=10, device=None):
-    """Regression calibration error: mean |pred - target| per prediction-value bin, averaged over bins.
+def _bin_index(pred, num_bins):
+    """Equal-width bins over [min, max] of the predictions; the max voxel goes in the top bin."""
+    lo, hi = pred.min(), pred.max()
+    edges = torch.linspace(0, 1, num_bins + 1, device=pred.device) * (hi - lo) + lo
+    return torch.bucketize(pred, edges[1:-1], right=True)
 
-    Torch re-implementation of the original numpy version. The numpy version could not run on CUDA
-    tensors that require grad and, even on CPU, produced a constant (no gradient). Here bin membership
-    is treated as constant and the gradient flows through the per-bin errors. Empty bins are ignored
-    (the original counted them as 0 and silently dropped the last bin).
+
+def reg_ece_eq2(predictions, targets, num_bins=10):
+    """Paper Eq. 2: sum_i |B_i|/N * |a_i - c_i|, with a_i - c_i = mean(pred) - mean(target) in bin i.
+
+    Bins are equal-width over the predicted range of each volume (M=10). Count-weighted, so it is on the scale
+    of MAE (<= MAE) and measures per-bin bias (calibration). Equivalent form: sum_i |sum_{v in B_i}(p - t)| / N.
+    Differentiable (bin membership is treated as constant). Computed per volume and averaged over the batch.
     """
+    out = []
+    for p, t in zip(predictions.float(), targets.float()):
+        p, t = p.flatten(), t.flatten()
+        with torch.no_grad():
+            idx = _bin_index(p, num_bins)
+        resid = torch.zeros(num_bins, device=p.device, dtype=p.dtype).scatter_add(0, idx, p - t)
+        out.append(resid.abs().sum() / p.numel())
+    return torch.stack(out).mean()
+
+
+@torch.no_grad()
+def reg_ece_legacy(predictions, targets, num_bins=10, device=None):
+    """Exact torch port of the ORIGINAL numpy reg_ece (commit b689107), per volume, averaged over the batch.
+
+    Mean |pred - target| per equal-width prediction bin (bin i: edge_i <= p < edge_i+1, so the max voxel is in no
+    bin); empty bins count as 0; np.average with equal bin-width weights over the first M-1 bins = plain mean of
+    those 9 bins. No gradient (the original returned a numpy-derived constant), so as a loss term it only shifts the
+    loss value and does not change training. `device` kept for the original signature.
+    """
+    out = []
+    for p, t in zip(predictions.float(), targets.float()):
+        p, t = p.flatten(), t.flatten()
+        err = (p - t).abs()
+        edges = torch.linspace(0, 1, num_bins + 1, device=p.device, dtype=torch.float64) * (p.max() - p.min()) + p.min()
+        edges = edges.to(p.dtype)
+        mean_err = torch.zeros(num_bins, device=p.device)
+        for i in range(num_bins):
+            sel = (p >= edges[i]) & (p < edges[i + 1])
+            if sel.any():
+                mean_err[i] = err[sel].mean()
+        out.append(mean_err[:num_bins - 1].mean())
+    return torch.stack(out).mean()
+
+
+def reg_ece_unweighted(predictions, targets, num_bins=10, device=None):
+    """The version used for the first 256^3 run (NOTES 7-9): mean |pred - target| per bin, unweighted mean over
+    non-empty bins, top bin included, differentiable. Kept only as a reported metric for comparison with 7b."""
     pred = predictions.float().flatten()
     err = (pred - targets.float().flatten()).abs()
     with torch.no_grad():
-        lo, hi = pred.min(), pred.max()
-        edges = torch.linspace(0, 1, num_bins + 1, device=pred.device) * (hi - lo) + lo
-        idx = torch.bucketize(pred, edges[1:-1], right=True)
+        idx = _bin_index(pred, num_bins)
         counts = torch.bincount(idx, minlength=num_bins)
     sums = torch.zeros(num_bins, device=pred.device, dtype=err.dtype).scatter_add(0, idx, err)
     nonempty = counts > 0
     return (sums[nonempty] / counts[nonempty]).mean()
+
+
+ECE_FUNCS = {'eq2': reg_ece_eq2, 'legacy': reg_ece_legacy, 'unweighted': reg_ece_unweighted}
+reg_ece = reg_ece_unweighted  # backward-compatible name used by older scripts in logs/
 
 
 def vector_class(vector, device='cpu'):
