@@ -1,5 +1,6 @@
 #Load Standard Libraries
 import inspect
+import json
 import os
 
 import numpy as np
@@ -294,6 +295,88 @@ def reg_ece_unweighted(predictions, targets, num_bins=10, device=None):
 
 ECE_FUNCS = {'eq2': reg_ece_eq2, 'legacy': reg_ece_legacy, 'unweighted': reg_ece_unweighted}
 reg_ece = reg_ece_unweighted  # backward-compatible name used by older scripts in logs/
+
+
+def cohort(shape):
+    """'Old' = 256^3 in-house scans, 'Young' = 260x311x260 HCP scans (identified by axis-1 size, as in test.py)."""
+    return 'Old' if int(shape[1]) == 256 else 'Young'
+
+
+# Bins of the true |J| (label) used for the error-by-magnitude diagnostics in test.py. Bin 0 = background.
+LABEL_BIN_EDGES = (0.0, 1e-6, 0.05, 0.1, 0.2, 0.4, 0.8, 3.0)
+
+
+@torch.no_grad()
+def error_diagnostics(output, label, eps=1e-6):
+    """Extra per-volume diagnostics written to the test CSVs (not part of the paper metrics).
+
+    Returns (scalars, bins):
+      scalars: brain-masked MAE (label > eps), p99 of label/prediction inside the mask and their relative error
+               (robust peak |J|, the quantity tDCS dosing papers report), and the share of the total absolute error
+               that sits in the top 1% of label voxels (hot spots).
+      bins:    per true-|J| bin (LABEL_BIN_EDGES): voxel count, MAE and mean bias (pred - label).
+    """
+    p, t = output.float().flatten(), label.float().flatten()
+    err = p - t
+    mask = t > eps
+    s = {'MAE_mask': float('nan'), 'p99_label': float('nan'), 'p99_pred': float('nan'),
+         'p99_relerr': float('nan'), 'hotspot_err_share': float('nan')}
+    n = int(mask.sum())
+    if n > 0:
+        k = max(1, int(round(0.99 * n)))
+        tm, pm = t[mask], p[mask]
+        p99_t = tm.kthvalue(k).values.item()
+        p99_p = pm.kthvalue(k).values.item()
+        hot = mask & (t >= p99_t)
+        s.update(MAE_mask=err[mask].abs().mean().item(), p99_label=p99_t, p99_pred=p99_p,
+                 p99_relerr=(p99_p - p99_t) / p99_t if p99_t > 0 else float('nan'),
+                 hotspot_err_share=(err[hot].abs().sum() / err.abs().sum().clamp(min=1e-12)).item())
+    edges = torch.tensor(LABEL_BIN_EDGES, device=t.device)
+    idx = torch.bucketize(t.clamp(max=LABEL_BIN_EDGES[-1]), edges[1:-1], right=True)
+    nb = len(LABEL_BIN_EDGES) - 1
+    cnt = torch.bincount(idx, minlength=nb).float()
+    abs_sum = torch.zeros(nb, device=t.device).scatter_add(0, idx, err.abs())
+    bias_sum = torch.zeros(nb, device=t.device).scatter_add(0, idx, err)
+    bins = [{'bin': i, 'lo': LABEL_BIN_EDGES[i], 'hi': LABEL_BIN_EDGES[i + 1], 'count': int(cnt[i]),
+             'MAE': (abs_sum[i] / cnt[i]).item() if cnt[i] > 0 else float('nan'),
+             'bias': (bias_sum[i] / cnt[i]).item() if cnt[i] > 0 else float('nan')} for i in range(nb)]
+    return s, bins
+
+
+def load_config(path):
+    """Flag defaults from a .yaml/.yml (needs pyyaml) or .json file: a flat mapping {flag_name: value}."""
+    with open(path) as f:
+        if path.endswith(('.yaml', '.yml')):
+            import yaml  # optional dependency, only needed for YAML configs
+            cfg = yaml.safe_load(f) or {}
+        else:
+            cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError(f'{path}: expected a mapping of flag names to values')
+    return cfg
+
+
+def parse_args_with_config(parser, argv=None):
+    """Add -config to `parser`, use the file's values as defaults, and let explicit flags override them.
+
+    Priority: command line > config file > argparse defaults. Unknown keys and invalid choices are errors."""
+    parser.add_argument('-config', type=str, default=None,
+                        help='YAML/JSON file of flag defaults (keys = flag names without "-"); explicit flags win')
+    pre, _ = parser.parse_known_args(argv)
+    if pre.config:
+        cfg = load_config(pre.config)
+        actions = {a.dest: a for a in parser._actions}
+        unknown = sorted(set(cfg) - set(actions))
+        if unknown:
+            parser.error(f'{pre.config}: unknown keys {unknown}')
+        for k, v in cfg.items():
+            a = actions[k]
+            if a.choices is not None and v not in a.choices:
+                parser.error(f'{pre.config}: {k}={v!r} not in {list(a.choices)}')
+            if a.type is not None and v is not None and not isinstance(v, bool):
+                cfg[k] = a.type(v)
+        parser.set_defaults(**cfg)
+    return parser.parse_args(argv)
 
 
 def vector_class(vector, device='cpu'):

@@ -623,3 +623,43 @@ output head (not implemented yet; `-head conv1` exists but allows negative outpu
 ### 10m. Defaults changed (2026-12-01)
 - `train.py -ece` default is now `legacy` (A: best test MAE/SSIM). `eq2` and `unweighted` remain available.
 - `slurm/test.sbatch` now defaults to `Models/p128_ece_legacy.pth`, 128³ window, `-sw_batch_size 4`, `-amp none`. Old 256³ model command is in its header.
+
+---
+
+## 11. Foundations: tests, configs, machine-readable results, report figures (2026-12-14)
+
+Branch `chore/foundations`. No model or loss change: with default flags, one training step on a synthetic cache gives
+the same L1/CE/ECE and val MAE as `main` (checked with seed 0, 96³, 1 batch).
+
+### 11a. What was added
+| File | What |
+|---|---|
+| `utils.py` | `parse_args_with_config` (`-config` YAML/JSON = flag defaults; explicit flags win; unknown keys and invalid choices are errors), `cohort(shape)`, `error_diagnostics` + `LABEL_BIN_EDGES` |
+| `configs/p128_ece_legacy.yaml`, `configs/p128_ece_eq2.yaml` | runs A and B (§10). A's config equals the defaults plus `-amp none` (verified in `tests/test_config.py`) |
+| `train.py` | `<save_path stem>_history.csv`: per-epoch train L1/CE/ECE/total/out>0 (rank 0), val MAE, lr, epoch time |
+| `test.py` | `Results/<name>/per_sample.csv`, `binned.csv`, `summary.json` (also with `-no_save`). The printed metrics are unchanged |
+| `tests/` + `pytest.ini` | 24 fast CPU tests: dataset/EXCLUDE/montage vector, L/R flip only for F3F4, metric hand cases, model shapes, config, preprocess padding crop, report. `pytest -m slow` runs the e2e micro-run: train → resume → test → report → slices, about 3 min on CPU |
+| `experiments/scripts/tdcs_report.py` | tables, paired subject-level bootstrap CI + Wilcoxon, figures R1–R3 and D1–D4, `summary.md` with a "where to improve next" section |
+| `experiments/scripts/slice_panels.py` | R4: T1 / ROAST / prediction / \|error\| for the best, median and worst sample per cohort (needs the cache and the saved NIfTIs, so it runs on HPG) |
+| `slurm/analyze.sbatch` | CPU job running both scripts |
+| `experiments/results.csv` | registry, seeded with the A/B seed-0 rows from §10l |
+| `experiments/00-baseline-seeds.md` | spec and job plan: seeds 1, 2 for A and B, re-test of seed 0, report (≈ 23 GPU-h). **Status: proposed** |
+| `requirements-analysis.txt` | pyyaml, pytest, matplotlib, scipy (not needed for train/test) |
+
+### 11b. New per-sample diagnostics (test CSVs only; not paper metrics)
+- `MAE_mask`: MAE over voxels with label > 1e-6.
+- `p99_label`, `p99_pred`, `p99_relerr`: robust peak \|J\| inside the head, and the relative error of the predicted peak.
+- `hotspot_err_share`: share of the total \|error\| in the top 1 % of label voxels.
+- `binned.csv`: voxel count, MAE and mean bias per true-\|J\| bin (edges 0, 1e-6, 0.05, 0.1, 0.2, 0.4, 0.8, 3).
+
+### 11c. Findings while testing
+- **Minimum crop is 96³.** The montage EfficientNet downsamples by 64, and InstanceNorm raises an error on a 1-voxel map
+  (64³ fails). SwinUNETR alone needs ≥ 64³. `test.py` centre-crops the input for the classifier without padding, so volumes
+  must also be ≥ the ROI. Real volumes are ≥ 256³, so this does not affect HPG runs.
+- A 128³ CPU forward pass takes ~2 min on the 8 GB Mac. Local tests use 96³ with `feature_size 12`.
+- The L4 smoke test must use `-amp bf16 -batch_size 1`: fp32 bs2 at 128³ needs 38.5 GiB (§10b).
+
+### 11d. Next
+Run `experiments/00-baseline-seeds.md` on HPG (user approval for each sbatch). Then pick the first method experiment from
+the D-figures. Candidates: cohort gap → harmonization/augmentation; error share by magnitude → weighted or physics loss;
+the learning curve → schedule.

@@ -10,7 +10,7 @@ You are the gate between code and GPU time. Be skeptical: your job is to find wh
 ## Checks (report each as PASS / FAIL / SKIPPED with a reason)
 1. **Tests**: `python -m pytest tests -q`. Quote the failures exactly.
 2. **Default equivalence**: on the synthetic cache with a fixed seed, run one forward+loss step with default flags on `main` and on the branch (`git worktree` or `git stash`). The loss and outputs must be equal to 1e-6. Run the micro-run commands from your scratch directory against the worktree path.
-3. **CPU micro-run**: a synthetic cache of 64³ volumes → `train.py -x 64 -y 64 -z 64 -batch_size 1 -num_epochs 2 -val_every 1 -limit_batches 2 -num_workers 0 -amp none -feature_size 12` → resume from `_last.pth` → `test.py -no_save -limit 2`. Pass = no NaN, no crash, metrics printed, resume works.
+3. **CPU micro-run**: `python -m pytest tests -q -m slow` (synthetic 64³ cache, 96³ crop, `feature_size 12`, 1 batch: train → resume → test → report). The crop must be ≥96³: the montage EfficientNet downsamples by 64 and InstanceNorm fails on a 1-voxel map. 128³ on the Mac takes ~2 min per forward pass, so do not use it locally. Pass = no NaN, no crash, CSVs and figures written, resume works.
 4. **New flag on**: the same micro-run with the new flag(s). It must run and differ from the default where expected.
 5. **Invariants**:
    - montage vector `[[1],[0]]` = F3F4;

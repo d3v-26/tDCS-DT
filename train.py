@@ -14,10 +14,10 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from monai.inferers import SlidingWindowInferer
 
 #Load Custom
-from utils import create_dataloaders, MultiModel, ECE_FUNCS
+from utils import create_dataloaders, MultiModel, ECE_FUNCS, parse_args_with_config
 
 
-def get_args():
+def get_args(argv=None):
     parser = argparse.ArgumentParser()
     # --- original arguments (same names) ---
     # Defaults follow the paper (Sec. 2.2, 2.5): 128^3 random crops, 128^3 sliding-window val, batch 2.
@@ -71,7 +71,7 @@ def get_args():
     parser.add_argument('-resume', type=str, default=None, help='path to a last-checkpoint to resume from')
     parser.add_argument('-limit_batches', type=int, default=None, help='debug: batches per epoch')
     parser.add_argument('-seed', type=int, default=0)
-    return parser.parse_args()
+    return parse_args_with_config(parser, argv)
 
 
 def validation(model, val_loader, inferer, device, autocast, limit=None, distributed=False):
@@ -151,6 +151,11 @@ def main():
 
     os.makedirs(os.path.dirname(args.save_path) or '.', exist_ok=True)
     last_path = os.path.splitext(args.save_path)[0] + '_last.pth'
+    # Per-epoch history for learning-curve plots (experiments/scripts/tdcs_report.py). Appended on resume.
+    hist_path = os.path.splitext(args.save_path)[0] + '_history.csv'
+    if is_main and (not args.resume or not os.path.exists(hist_path)):  # resumed pre-history runs get a new file
+        with open(hist_path, 'w') as f:
+            f.write('epoch,train_L1,train_CE,train_ECE,train_total,train_out_pos,val_MAE,lr,epoch_time_s\n')
     start_epoch, best_mae, best_epoch, it_num, bad_vals = 0, float('inf'), -1, 0, 0
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device)
@@ -172,6 +177,7 @@ def main():
             train_loader.sampler.set_epoch(epoch)
         train_model.train()
         sums = torch.zeros(5, device=device)  # L1, CE, ECE, total, frac(output>0) - accumulated on GPU (no per-step sync)
+        ep_sums, ep_n = torch.zeros(5, device=device), 0  # same quantities over the whole epoch (history CSV)
         n_log, t_data, t_epoch = 0, 0.0, time.time()
         t_last = time.time()
         for i, batch in enumerate(train_loader):
@@ -200,8 +206,11 @@ def main():
             scaler.update()
             sched.step()
 
-            sums += torch.stack([loss1.detach(), loss2.detach(), loss3.detach(), loss.detach(),
-                                 (output.detach() > 0).float().mean()])
+            step_vals = torch.stack([loss1.detach(), loss2.detach(), loss3.detach(), loss.detach(),
+                                     (output.detach() > 0).float().mean()])
+            sums += step_vals
+            ep_sums += step_vals
+            ep_n += 1
             n_log += 1
             it_num += 1
             last_step = i + 1 == steps_per_epoch
@@ -216,7 +225,9 @@ def main():
                 n_log = 0
             t_last = time.time()
 
-        msg = f'Epoch [{epoch + 1}/{args.num_epochs}] done in {time.time() - t_epoch:.0f}s'
+        epoch_time = time.time() - t_epoch
+        msg = f'Epoch [{epoch + 1}/{args.num_epochs}] done in {epoch_time:.0f}s'
+        avg_mae = None
         if (epoch + 1) % args.val_every == 0 or epoch + 1 == args.num_epochs:
             t_val = time.time()
             avg_mae = validation(model, val_loader, inferer, device, autocast, limit=args.limit_batches,
@@ -233,6 +244,10 @@ def main():
         log(msg)
 
         if is_main:
+            ep = (ep_sums / max(1, ep_n)).tolist()
+            with open(hist_path, 'a') as f:
+                f.write(f'{epoch + 1},' + ','.join(f'{v:.6g}' for v in ep) +
+                        f',{"" if avg_mae is None else f"{avg_mae:.6g}"},{sched.get_last_lr()[0]:.6g},{epoch_time:.1f}\n')
             torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'scheduler': sched.state_dict(),
                         'scaler': scaler.state_dict(), 'epoch': epoch, 'best_mae': best_mae, 'best_epoch': best_epoch,
                         'it': it_num, 'bad_vals': bad_vals, 'args': vars(args)}, last_path)

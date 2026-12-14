@@ -30,7 +30,7 @@ The **user approves the spec** before implementation starts.
 
 ## 3. Verification ladder (do not skip steps)
 1. CPU unit tests pass (`pytest tests/`, synthetic data).
-2. CPU micro-run: synthetic cache of a few 64³ subjects, 2 epochs, `-limit_batches 2`, followed by test.py. No NaN, and checkpoint/resume works.
+2. CPU micro-run: `pytest tests -m slow` (synthetic cache, 96³ crop = the minimum for the montage classifier, 1 batch; train → resume → test → report). No NaN, and checkpoint/resume works.
 3. GPU smoke test on L4 (`hpg-slurm`): real data, `-limit_batches 40`, 2 epochs, test `-limit 5`.
 4. Full run.
 

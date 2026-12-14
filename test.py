@@ -1,5 +1,7 @@
 #Load Standard Libraries
 import argparse
+import csv
+import json
 import os
 from collections import defaultdict
 
@@ -14,7 +16,8 @@ from monai.inferers import SlidingWindowInferer
 from monai.metrics import SSIMMetric
 
 #Load Custom
-from utils import create_test_dataloader, MultiModel, ECE_FUNCS, mscr_loss
+from utils import (create_test_dataloader, MultiModel, ECE_FUNCS, mscr_loss, parse_args_with_config, cohort,
+                   error_diagnostics)
 
 
 def center_crop(t, roi):
@@ -50,7 +53,7 @@ def main():
     parser.add_argument('-limit', type=int, default=None, help='debug: evaluate only the first N test samples')
     parser.add_argument('-include_empty', action='store_true',
                         help='keep the all-zero test label 117166_C3Fp2 (n=88, as in NOTES 7b)')
-    args = parser.parse_args()
+    args = parse_args_with_config(parser)
 
     fallback = {'x': 256, 'y': 256, 'z': 256, 'head': 'conv1', 'montage_norm': 'batch', 'feature_size': 24}
     last = os.path.splitext(args.save_path)[0] + '_last.pth'
@@ -85,6 +88,7 @@ def main():
     # group 'old' = 256^3 in-house scans, 'young' = 260x311x260 HCP scans (same split as original script)
     autocast = lambda: torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
     metrics = defaultdict(lambda: defaultdict(float))
+    rows, bin_rows = [], []  # per-sample metrics + diagnostics, and per-sample error by true-|J| bin (CSV outputs)
     with torch.no_grad():
         for i, batch in enumerate(test_loader):
             if args.limit is not None and i >= args.limit:
@@ -111,7 +115,11 @@ def main():
                 'Accuracy': 100.0 * (output_class == vector_label).float().item(),
                 'NegFrac': (output < 0).float().mean().item(),
             }
-            group = 'Old' if batch['shape'][0][1].item() == 256 else 'Young'
+            group = cohort(batch['shape'][0])
+            diag, bins = error_diagnostics(output, label)
+            sid, montage = batch['subject'][0], name[len(batch['subject'][0]) + 1:]
+            rows.append({'name': name, 'subject': sid, 'montage': montage, 'group': group, **m, **diag})
+            bin_rows += [{'name': name, 'subject': sid, 'montage': montage, 'group': group, **b} for b in bins]
             for g in ('All', group):
                 metrics[g]['n'] += 1
                 for k, v in m.items():
@@ -123,9 +131,23 @@ def main():
                          os.path.join(results_dir, f'{name}_output_J.nii.gz'))
             print(f'Finished Running: {name}, ' + ', '.join(f'{k}: {v:.5f}' for k, v in m.items()), flush=True)
 
+    summary = {}
     for g, d in metrics.items():
         n = d.pop('n')
+        summary[g] = {'n': int(n), **{k: v / n for k, v in d.items()}}
         print(f'{g} (n={int(n)}) - ' + ', '.join(f'{k}: {v / n:.5f}' for k, v in d.items()), flush=True)
+
+    # Machine-readable outputs for experiments/scripts/tdcs_report.py (written even with -no_save).
+    for fname, data in (('per_sample.csv', rows), ('binned.csv', bin_rows)):
+        if data:
+            with open(os.path.join(results_dir, fname), 'w', newline='') as f:
+                w = csv.DictWriter(f, fieldnames=list(data[0]))
+                w.writeheader()
+                w.writerows(data)
+    with open(os.path.join(results_dir, 'summary.json'), 'w') as f:
+        json.dump({'model': args.save_path, 'config': {k: v for k, v in vars(args).items()}, 'groups': summary}, f,
+                  indent=1, default=str)
+    print(f'Wrote per_sample.csv, binned.csv, summary.json to {results_dir}', flush=True)
 
 
 if __name__ == '__main__':

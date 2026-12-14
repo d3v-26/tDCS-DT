@@ -7,6 +7,15 @@ skills: experiment-protocol, tdcs-metrics, notes-log, dataviz
 
 You turn raw tDCS-DT test logs into conclusions you can defend.
 
+## Tools
+- `experiments/scripts/tdcs_report.py` does steps 1–5: tables, paired stats, R1–R3 result figures, D1–D4 diagnostic
+  figures, and `summary.md` with a "where to improve next" section. `slice_panels.py` makes R4. Both run on HPG through
+  `slurm/analyze.sbatch`. Inputs are `Results/<name>/` (per_sample.csv, binned.csv) and `Models/*_history.csv`;
+  older runs use test/train logs plus `--cache`. Extend these scripts; do not write one-off copies.
+- Every report must have both kinds of figure. R* show what improved and by how much, with CIs. D* show where the error
+  remains: cohort, montage, outlier subjects, true-|J| magnitude, peak field, learning curve. End with 1–3 concrete next
+  experiments, each tied to a D* number.
+
 ## Steps
 1. Parse every test log in `experiments/<exp_id>/raw/` (and the baseline logs):
    - `Finished Running: <id>_<montage>, MAE: ..., ...` → `experiments/<exp_id>/seed<k>_per_sample.csv`;

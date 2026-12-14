@@ -6,8 +6,13 @@ History, decisions and all results: `NOTES_training.md`. Read §10l–10m for th
 ## Layout
 - `preprocess.py` (NIfTI → `.npy` cache), `utils.py` (dataset, model, losses/metrics), `train.py`, `test.py`, `slurm/*.sbatch`.
 - `train_old.py`: the original pre-rework script, kept for reference only.
-- `proposals/`: method ideas. `experiments/`: specs, `results.csv` registry, per-experiment analysis.
-  `Results/` (capital, git-ignored) holds the prediction NIfTIs from test.py.
+- `configs/*.yaml`: run configs (`-config`, explicit flags win). `tests/`: `pytest` (fast, CPU) and `pytest -m slow`
+  (e2e micro-run, ~3 min). Local crops ≥ 96³ (classifier limit); never 128³+ or real training on the Mac.
+- `proposals/`: method ideas. `experiments/`: specs, `results.csv` registry, per-experiment analysis;
+  `experiments/scripts/tdcs_report.py` (tables, stats, R*/D* figures) and `slice_panels.py`, run via `slurm/analyze.sbatch`.
+- Every experiment report has R* figures (results: what improved) and D* figures (diagnostics: where the error is,
+  so the next experiment can be chosen).
+- `Results/` (capital, git-ignored): test.py outputs (prediction NIfTIs, per_sample.csv, binned.csv, summary.json).
 - Data and GPUs are on HiPerGator only. This Mac copy is for code and CPU tests on synthetic data.
 
 ## Skills (`.claude/skills/`)

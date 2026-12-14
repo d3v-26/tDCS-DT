@@ -1,0 +1,7 @@
+date,exp_id,commit,job_id,seed,model_path,group,n,MAE,MSE,SSIM,MSCR,ECE_eq2,ECE_legacy,Accuracy,NegFrac,notes
+2026-12-01,baseline-A,aa0a382+uncommitted,53650849,0,Models/p128_ece_legacy.pth,All,87,0.02971,0.02523,0.8143,,0.01641,,100,0,NOTES 10k/10l; from summary table (MSCR/ECE_legacy not copied into NOTES)
+2026-12-01,baseline-A,aa0a382+uncommitted,53650849,0,Models/p128_ece_legacy.pth,Old,45,0.01825,0.01677,0.8923,,0.00931,,100,0,NOTES 10l
+2026-12-01,baseline-A,aa0a382+uncommitted,53650849,0,Models/p128_ece_legacy.pth,Young,42,0.04197,0.03430,0.7307,,0.02401,,100,0,NOTES 10l
+2026-12-01,baseline-B,aa0a382+uncommitted,53650850,0,Models/p128_ece_eq2.pth,All,87,0.03143,0.02288,0.8010,,0.00863,,100,0,NOTES 10k/10l
+2026-12-01,baseline-B,aa0a382+uncommitted,53650850,0,Models/p128_ece_eq2.pth,Old,45,0.01959,0.01511,0.8832,,0.00478,,100,0,NOTES 10l
+2026-12-01,baseline-B,aa0a382+uncommitted,53650850,0,Models/p128_ece_eq2.pth,Young,42,0.04411,0.03120,0.7130,,0.01276,,100,0,NOTES 10l

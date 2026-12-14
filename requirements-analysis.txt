@@ -1,0 +1,6 @@
+# Extras for configs, tests and reports (not needed to train or test the model).
+#   uv pip install --python envs/tdcs/bin/python -r requirements-analysis.txt
+pyyaml        # -config *.yaml (JSON configs need nothing)
+pytest        # tests/
+matplotlib    # experiments/scripts/*.py figures
+scipy         # Wilcoxon test in tdcs_report.py (skipped with a dash if missing)

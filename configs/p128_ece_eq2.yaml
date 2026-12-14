@@ -1,0 +1,26 @@
+# Baseline B (NOTES 10b/10f/10l): paper setup, paper Eq. 2 ECE (count-weighted per-bin bias, differentiable).
+# Usage: sbatch slurm/train128.sbatch -config configs/p128_ece_eq2.yaml -seed 1 -save_path Models/p128_ece_eq2_s1.pth
+# Explicit flags override values here. num_workers is set by the sbatch script.
+x: 128
+y: 128
+z: 128
+batch_size: 2
+root_dir: cache
+num_epochs: 120
+amp: none            # fp32 (NOTES 10g)
+head: conv3relu
+montage_norm: instance
+feature_size: 24
+ece: eq2
+w_ece: 0.5
+w_class: 0.5
+lr: 1.0e-4
+weight_decay: 1.0e-5
+warmup_epochs: 2
+grad_clip: 1.0
+aug: paper
+label_clip: 3.0
+patience: 15
+val_every: 2
+sw_batch_size: 4
+overlap: 0.25
