@@ -15,8 +15,8 @@
 - Risks / how it could fool us:
   - **Half the data per decoder.** Each decoder sees about 354 subjects × 1 montage. The gain could fade or reverse; that is part of the answer.
   - **Batch with one montage.** With batch 2 and random sampling, ~50% of batches contain only one montage, so the other decoder gets no gradient that step. AdamW then still applies weight decay to it, and the effective learning rate per decoder is about halved. Option (only if needed, as a separate change): a montage-balanced sampler (one F3-F4 + one C3-Fp2 per batch). Not part of this experiment.
-  - **DDP**: unused parameters in single-montage batches would need `find_unused_parameters=True`. train128 is single-GPU, so this is n/a for this run. Raise an error if DDP and per-montage decoders are combined without the flag.
-  - Parameter count differs from A, so part of any gain could be capacity alone. 03 (FiLM, +4.5k parameters) is the control for that.
+  - **DDP**: unused parameters in single-montage batches need `find_unused_parameters=True`; `train.py` sets it automatically for `-decoder per_montage`. On multiple L4s (batch 1 per GPU), every GPU batch holds a single montage, so the other decoder always gets gradient only through the all-reduce. The update is still correct, but it is noisier than on 1× RTX with batch 2.
+  - Parameter count differs from A, so part of any gain could be capacity alone. 03 (FiLM, +2.3k parameters) is the control for that.
 - Compute: 3 seeds × ~6 h (a slightly heavier decoder pass) ≈ 18 GPU-h. Memory is fine: +4.9M parameters on 96 GB.
 - Code changes (default = current behaviour):
   - `-decoder shared|per_montage` (default shared) in `train.py`, stored in checkpoint `args` and read by `test.py`.
@@ -29,4 +29,4 @@
     - with `-decoder shared`, the model is unchanged;
     - parameter count = A + decoder copy.
 - Config: `configs/p128_per_montage_decoder.yaml` = A + `decoder: per_montage`.
-- Status: proposed
+- Status: implemented and tested on CPU (branch `chore/foundations`); awaiting run approval

@@ -41,4 +41,7 @@ methods-researcher → experiment-designer → [USER approves spec] → implemen
 - New behaviour goes behind flags whose defaults keep current results. One factor per experiment. At least 3 seeds and subject-level CIs before claiming a gain.
 - Test n=87 (Old 45 / Young 42). Metrics in fp32. The paper's ECE is not reproducible; never claim to beat it.
 - No compute on HiPerGator login nodes.
+- GPUs: train on **multiple L4s** (`slurm/train_l4.sbatch`, ≤3 per node, 24 GB each) or the **RTX PRO 6000s**
+  (`hpg-rtx6000`, 96 GB, `train128.sbatch` / `train.sbatch`). Not B200. All arms of one comparison use the same GPU
+  setup. Details and sources: `.claude/skills/hpg-slurm`.
 - Record every job and decision in `NOTES_training.md` + `experiments/results.csv`.

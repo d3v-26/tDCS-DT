@@ -20,4 +20,4 @@
   - The history CSV logs `exp(a_m)` per epoch (2 extra columns, only when enabled).
   - Tests: identity at init (flag on = flag off at step 0); the scale is applied per sample in a mixed-montage batch; old checkpoints load.
 - Config: `configs/p128_montage_scale.yaml` = A + `montage_scale_param: exp`.
-- Status: proposed
+- Status: implemented and tested on CPU (branch `chore/foundations`); awaiting run approval

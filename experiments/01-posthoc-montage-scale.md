@@ -15,14 +15,20 @@
   - Fitting on Test would leak. Fit on **Val only**, and put the fitted values in `summary.json`.
   - Val has n=44 subjects, so the `s_m` estimates are noisy. Report a bootstrap CI over Val subjects for each `s_m`.
   - MAE is minimized by a median-type estimator, so the s that minimizes MAE can differ from the s that minimizes MSE. Optimize MAE (the selection metric) and also report MSE.
-- Compute: one GPU job per model of about 15 min (Val + Test inference, `hpg-rtx6000`, 1 GPU). About 0.25 GPU-h per model, ~1.5 GPU-h for A and B × 3 seeds.
+- Compute: per model, one Val test job and one Test job (~5–10 min each, 1 GPU, L4 or RTX) plus a CPU fit job. About 0.3 GPU-h per model.
+- Job chain (per model):
+  ```
+  sbatch slurm/test.sbatch -split Val -save_path Models/p128_ece_legacy.pth -results_path p128_ece_legacy_val   # keeps NIfTIs
+  python experiments/scripts/fit_montage_scale.py --results Results/p128_ece_legacy_val --cache cache  # CPU job
+  sbatch slurm/test.sbatch -save_path Models/p128_ece_legacy.pth -results_path p128_ece_legacy_scaled \
+      -montage_scale Results/p128_ece_legacy_val/montage_scale.json
+  ```
 - Code changes (flags off = identical outputs):
   - `test.py -split Test|Val` (default Test). Val is evaluated exactly like Test.
   - `test.py -montage_scale F3F4=<s>,C3Fp2=<s>` (default none): multiplies the prediction before metrics and before saving.
-  - New `experiments/scripts/fit_montage_scale.py`:
-    - runs the model on Val with the same sliding-window settings;
-    - for each montage, grid-searches s ∈ [0.80, 1.20] in 0.0025 steps, accumulating Σ|s·p − t| per volume on the GPU in chunks;
-    - writes `Results/<name>/montage_scale.json` with s, the Val MAE before and after, and a subject-bootstrap CI.
+  - New `experiments/scripts/fit_montage_scale.py` (CPU), using the Val prediction NIfTIs from `test.py -split Val`:
+    - the optimum is exact, with no grid: Σ|s·p − t| = Σ p·|s − t/p|, so s is the median of t/p weighted by p/N_volume (voxels with p = 0 do not depend on s), read from a histogram with 5e-4 bins;
+    - writes `Results/<name>_val/montage_scale.json` with s, the Val MAE before and after, and a subject-bootstrap CI.
   - Tests: a synthetic case where the label is 0.9 × pred for F3F4 and 1.1 × pred for C3Fp2 recovers s within one grid step; with no scale flag, test.py output is unchanged.
 - Report: R1–R3 compare A with A+scale. Add the per-montage scale-ratio diagnostic (D5, see below) before and after scaling.
-- Status: proposed
+- Status: implemented and tested on CPU (branch `chore/foundations`); awaiting run approval

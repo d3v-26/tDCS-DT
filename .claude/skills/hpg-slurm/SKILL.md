@@ -22,20 +22,34 @@ description: How to run tDCS-DT jobs on UF HiPerGator - cluster rules, partition
 - If ssh is not set up (no key, Duo prompt), stop and give the user the command to run with `! <cmd>`.
 
 ## Resources (account/qos `ruogu.fang`)
-| Use | Partition | GPU flag | Typical |
-|---|---|---|---|
-| Smoke tests, small jobs | `hpg-turin` | `--gpus=l4:1` (22 GB) | 45 min, 6 CPU, 48 GB. 256³ OOMs on L4; use 128³ |
-| Training / test | `hpg-rtx6000` | `--gpus=rtx_pro_6000:N` (96 GB) | 128³ fp32 bs2 on 1 GPU, ~3 d limit; test 1 GPU ~5 min |
-| CPU (preprocess, analysis) | `hpg-default,hpg-milan,hpg-turin` | none | 16 CPU, 96 GB |
-| B200 | | | usually 100% busy; do not plan on it |
+Source: UFIT-RC docs, checked 2026-12-14: docs.rc.ufl.edu/resources/gpus, /scheduler/gpu_access, /scheduler/gpu_use,
+/scheduler/partition_limits. Re-check them if a request is rejected.
 
-- Env: `envs/tdcs` (uv venv, Python 3.12, torch 2.14.1+cu130, MONAI 1.6.1). In sbatch: `PY=${PY:-$SLURM_SUBMIT_DIR/envs/tdcs/bin/python}`.
+| GPU | Partition | Per node | VRAM | CPU cores per GPU | GRES type | Max time |
+|---|---|---|---|---|---|---|
+| **L4** | `hpg-turin` (the default when a GPU is requested) | 3 | 24 GB | 4 (reserved) | `l4` | 14 d |
+| **RTX PRO 6000** (Blackwell) | `hpg-rtx6000` | 8 | 96 GB | 16 | `rtx-pro-6000` | (not listed; our 3-day jobs ran) |
+| B200 | `hpg-b200` | 8 | 180 GB | 14 | `b200` | 14 d; for jobs needing extreme VRAM, usually full |
+| CPU only | `hpg-default,hpg-milan,hpg-turin` | – | – | – | – | 31 d (turin 14 d) |
+
+**Use multiple L4 GPUs or the RTX PRO 6000 GPUs for training. Do not plan on B200.**
+- **L4, multi-GPU (DDP):** `slurm/train_l4.sbatch` (`--gres=gpu:l4:2`, 8 CPU, batch 1 per GPU).
+  - 2 L4s = global batch 2 = the 1× RTX bs2 setup.
+  - At most 3 L4s per node. The script is single-node (`torchrun --standalone`), so it can use at most 3.
+  - Each L4 has 24 GB. fp32 bs2 at 128³ needs 38.5 GiB (NOTES 10b), so it never fits one L4. fp32 bs1 must pass a smoke test first; if it OOMs, use `-amp bf16`.
+  - Request ≥ 1 CPU core per GPU. 4 are reserved per L4, so `num_workers` ≈ 3 per GPU.
+- **RTX PRO 6000:** `slurm/train128.sbatch` (1 GPU, fp32 bs2, as runs A/B) or `slurm/train.sbatch` (DDP, N GPUs).
+  - 96 GB is enough for every config at 128³, and for 256³ at bs1.
+  - The scripts use `--gpus=rtx_pro_6000:N`, which worked for our jobs. The docs spell the GRES type `rtx-pro-6000`; prefer that spelling in new scripts and confirm with `sinfo -p hpg-rtx6000 -o %G`.
+- **Same setup for every arm of a comparison.** Baseline and candidates must use the same GPU type, GPU count, per-GPU batch and precision. A 2×L4 bs1 result is not paired with a 1×RTX bs2 baseline. Either re-run the baseline on the same setup, or keep the whole comparison on one setup. Record the setup in NOTES and in `experiments/results.csv` notes.
+- **Request format:** `--gpus=N` hides GPU use from `slurmInfo`; `--gres=gpu:TYPE:N` reports it. New scripts use `--gres`. To override an existing script's `#SBATCH --gpus=...` from the command line, pass `--gpus=...` (overriding with `--gres` would add a second, conflicting request).
+- Env: `envs/tdcs` (uv venv, Python 3.12, torch 2.14.1+cu130, MONAI 1.6.1). In sbatch: `PY=${PY:-$SLURM_SUBMIT_DIR/envs/tdcs/bin/python}`. Analysis extras: `requirements-analysis.txt`.
 - `export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
-- Multi-GPU: `$PY -m torch.distributed.run --standalone --nproc_per_node=$NGPU train.py ...`. The global batch is `batch_size × GPUs`. Re-check lr when you change it.
+- Multi-GPU launch: `$PY -m torch.distributed.run --standalone --nproc_per_node=$NGPU train.py ...`. With `-decoder per_montage`, DDP runs with `find_unused_parameters=True` (set automatically).
 - Logs: `#SBATCH --output=logs/%x_%j.out`.
 
 ## Templates in `slurm/`
-- `preprocess.sbatch`, `train.sbatch` (DDP, 256³), `train128.sbatch` (paper setup, 1 GPU), `test.sbatch` (128³ default; extra args pass through `"$@"`).
+- `preprocess.sbatch`, `train.sbatch` (DDP on RTX, 256³), `train128.sbatch` (paper setup, 1 RTX), `train_l4.sbatch` (paper setup, DDP on N L4s), `test.sbatch` (128³ default; extra args pass through `"$@"`; on L4: `sbatch --partition=hpg-turin --gpus=l4:1 slurm/test.sbatch -sw_batch_size 1 ...`), `analyze.sbatch` (CPU report).
 - `logs/smoke.sbatch`: a full smoke chain on 4 subjects (preprocess → train → resume → test).
 - New experiment: copy the closest template and change `--job-name` to the experiment id. Pass flags with `"$@"`; do not hard-code new defaults into the template.
 

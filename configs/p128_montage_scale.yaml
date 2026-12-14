@@ -1,0 +1,26 @@
+# Experiment 02 learned per-montage output gain (experiments/02-*.md): baseline A + exactly one change.
+# Usage: sbatch slurm/train128.sbatch -config configs/p128_montage_scale.yaml -seed 0 -save_path Models/p128_montage_scale_s0.pth
+x: 128
+y: 128
+z: 128
+batch_size: 2
+root_dir: cache
+num_epochs: 120
+amp: none            # fp32 (NOTES 10g)
+head: conv3relu
+montage_norm: instance
+feature_size: 24
+ece: legacy
+w_ece: 0.5
+w_class: 0.5
+lr: 1.0e-4
+weight_decay: 1.0e-5
+warmup_epochs: 2
+grad_clip: 1.0
+aug: paper
+label_clip: 3.0
+patience: 15
+val_every: 2
+sw_batch_size: 4
+overlap: 0.25
+montage_scale_param: exp

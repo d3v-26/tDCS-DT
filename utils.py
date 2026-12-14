@@ -1,4 +1,5 @@
 #Load Standard Libraries
+import copy
 import inspect
 import json
 import os
@@ -147,8 +148,8 @@ def create_dataloaders(batch_size, cache_dir, x, y, z, num_workers=8, spatial_au
     return train_loader, val_loader
 
 
-def create_test_dataloader(cache_dir, num_workers=4, label_clip=3.0, exclude=True):
-    return _loader(TDCSDataset(cache_dir, 'Test', roi_size=None, train=False, label_clip=label_clip, exclude=exclude),
+def create_test_dataloader(cache_dir, num_workers=4, label_clip=3.0, exclude=True, split='Test'):
+    return _loader(TDCSDataset(cache_dir, split, roi_size=None, train=False, label_clip=label_clip, exclude=exclude),
                    1, False, num_workers)
 
 ##########################################################################################################################
@@ -156,13 +157,47 @@ def create_test_dataloader(cache_dir, num_workers=4, label_clip=3.0, exclude=Tru
 # Model
 
 
+# SwinUNETR decoder blocks in forward order (MONAI 1.5/1.6 names). With feature size f they output 8f, 4f, 2f, f, f
+# channels; `out` is the final 1x1x1 conv.
+DECODER_BLOCKS = ('decoder5', 'decoder4', 'decoder3', 'decoder2', 'decoder1', 'out')
+
+
+def swin_encode(sw, x):
+    """Encoder half of MONAI SwinUNETR.forward (MONAI 1.5/1.6): returns the skip features for the decoder."""
+    hidden = sw.swinViT(x, sw.normalize)
+    return (sw.encoder1(x), sw.encoder2(hidden[0]), sw.encoder3(hidden[1]), sw.encoder4(hidden[2]),
+            sw.encoder10(hidden[4]), hidden[3])
+
+
+def swin_decode(dec, feats, film=None, v=None):
+    """Decoder half of SwinUNETR.forward. `dec` maps DECODER_BLOCKS names to modules (a SwinUNETR or a ModuleDict).
+    film: optional ModuleList of 5 Linear(n_montages -> 2C) layers applied after decoder5..decoder1 as
+    h * (1 + gamma) + beta, with v the montage vector (B x n_montages)."""
+    enc0, enc1, enc2, enc3, dec4, h3 = feats
+    skips = (h3, enc3, enc2, enc1, enc0)
+    h = dec4
+    for i, (name, skip) in enumerate(zip(DECODER_BLOCKS[:5], skips)):
+        h = getattr(dec, name)(h, skip) if not isinstance(dec, nn.ModuleDict) else dec[name](h, skip)
+        if film is not None:
+            gamma, beta = film[i](v).to(h.dtype).chunk(2, dim=1)
+            h = h * (1 + gamma[..., None, None, None]) + beta[..., None, None, None]
+    return (dec.out if not isinstance(dec, nn.ModuleDict) else dec['out'])(h)
+
+
 class MultiModel(nn.Module):
     def __init__(self, in_channels_img, in_channels_vector, out_channels, x, y, z,
-                 feature_size=24, use_checkpoint=False, use_flash_attention=False, head='conv1', montage_norm='batch'):
+                 feature_size=24, use_checkpoint=False, use_flash_attention=False, head='conv1', montage_norm='batch',
+                 montage_scale_param='none', montage_cond='head', decoder='shared'):
         """head: 'conv1'     1x1x1 conv, no activation (original code; outputs can be negative)
                  'conv3relu' 3x3x3 conv -> ReLU (paper Fig. 1 without the norm layer, see NOTES 10)
                  'paper'     3x3x3 conv -> BatchNorm -> ReLU (paper Fig. 1 exactly)
-           montage_norm: 'batch' (MONAI default = original) | 'instance' | 'group' for the EfficientNet classifier."""
+           montage_norm: 'batch' (MONAI default = original) | 'instance' | 'group' for the EfficientNet classifier.
+           Montage-specific capacity (experiments 02-04; defaults = original model, identical parameters and keys):
+           montage_scale_param: 'none' | 'exp'  learned per-montage gain exp(a_m) on the output (02)
+           montage_cond:        'head' | 'film' montage one-hot only at the head, or also FiLM after every decoder
+                                                block, zero-initialised (03)
+           decoder:             'shared' | 'per_montage' one decoder (+ out conv and head) per montage on a shared
+                                                encoder; montage 0 uses the backbone's own decoder (04)"""
         super(MultiModel, self).__init__()
         kw = dict(in_channels=in_channels_img, out_channels=out_channels, spatial_dims=3,
                   feature_size=feature_size, use_checkpoint=use_checkpoint)
@@ -173,6 +208,24 @@ class MultiModel(nn.Module):
                 raise ValueError('use_flash_attention needs MONAI >= 1.5')
             kw['use_flash_attention'] = True
         self.backbone = SwinUNETR(**kw)
+        self.n_montages = in_channels_vector
+        self.montage_scale_param, self.montage_cond, self.decoder = montage_scale_param, montage_cond, decoder
+        if montage_scale_param not in ('none', 'exp') or montage_cond not in ('head', 'film') or \
+                decoder not in ('shared', 'per_montage'):
+            raise ValueError(f'bad montage options {montage_scale_param}, {montage_cond}, {decoder}')
+        if montage_cond == 'film':
+            chans = (8 * feature_size, 4 * feature_size, 2 * feature_size, feature_size, feature_size)
+            self.film = nn.ModuleList(nn.Linear(in_channels_vector, 2 * c) for c in chans)
+            for lin in self.film:  # identity at init: the model starts as the 'head' model
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+        if decoder == 'per_montage':
+            # independent random init per montage (a fresh SwinUNETR provides the decoder blocks)
+            self.extra_decoders = nn.ModuleList(
+                nn.ModuleDict({n: getattr(SwinUNETR(**kw), n) for n in DECODER_BLOCKS})
+                for _ in range(in_channels_vector - 1))
+        if montage_scale_param == 'exp':
+            self.montage_log_scale = nn.Parameter(torch.zeros(in_channels_vector))
 
         c_in = out_channels + in_channels_vector
         if head == 'conv1':
@@ -183,6 +236,12 @@ class MultiModel(nn.Module):
             self.head = nn.Sequential(nn.Conv3d(c_in, 1, kernel_size=3, padding=1), nn.BatchNorm3d(1), nn.ReLU())
         else:
             raise ValueError(f'unknown head {head}')
+        if decoder == 'per_montage':
+            self.extra_heads = nn.ModuleList(copy.deepcopy(self.head) for _ in range(in_channels_vector - 1))
+            for h in self.extra_heads:  # independent init, like the decoders
+                for mod in h.modules():
+                    if hasattr(mod, 'reset_parameters'):
+                        mod.reset_parameters()
 
         blocks_args_str = [
             "r1_k3_s11_e1_i32_o16_se0.25",
@@ -199,14 +258,41 @@ class MultiModel(nn.Module):
         self.montage = EfficientNet(blocks_args_str, num_classes=2, image_size=x, spatial_dims=3, in_channels=1,
                                     norm=norm)
 
-    def predict(self, x_img, x_vector):
-        """E-field map only (no montage classifier) - used for sliding-window inference."""
-        backbone_output = self.backbone(x_img)
+    def _head(self, head, backbone_output, x_vector):
         # x_vector: B x 2 x 1 -> B x 2 x 1 x 1 x 1, broadcast over space (expand: no memory copy).
         # A batch-1 vector is also broadcast over the batch (sliding-window inference with sw_batch_size > 1).
         b = backbone_output.shape[0]
         x_vector = x_vector.to(backbone_output.dtype)[..., None, None].expand(b, -1, *backbone_output.shape[2:])
-        return self.head(torch.cat([backbone_output, x_vector], dim=1))
+        return head(torch.cat([backbone_output, x_vector], dim=1))
+
+    def predict(self, x_img, x_vector):
+        """E-field map only (no montage classifier) - used for sliding-window inference."""
+        b = x_img.shape[0]
+        if x_vector.shape[0] == 1 and b > 1:  # sliding window: one montage for all windows of a volume
+            x_vector = x_vector.expand(b, -1, -1)
+        m = x_vector[:, :, 0].argmax(dim=1)
+        if self.montage_cond == 'head' and self.decoder == 'shared':
+            out = self._head(self.head, self.backbone(x_img), x_vector)  # original path, unchanged
+        else:
+            feats = swin_encode(self.backbone, x_img)
+            film = self.film if self.montage_cond == 'film' else None
+            v = x_vector[:, :, 0]
+            if self.decoder == 'shared':
+                out = self._head(self.head, swin_decode(self.backbone, feats, film, v), x_vector)
+            else:
+                out = None
+                for mi in m.unique().tolist():  # route each sample through its montage's decoder and head
+                    idx = (m == mi).nonzero(as_tuple=True)[0]
+                    dec = self.backbone if mi == 0 else self.extra_decoders[mi - 1]
+                    head = self.head if mi == 0 else self.extra_heads[mi - 1]
+                    sub = swin_decode(dec, tuple(f[idx] for f in feats), film, v[idx])
+                    o = self._head(head, sub, x_vector[idx])
+                    if out is None:
+                        out = o.new_zeros((b, *o.shape[1:]))
+                    out[idx] = o
+        if self.montage_scale_param == 'exp':
+            out = out * torch.exp(self.montage_log_scale).to(out.dtype)[m].view(-1, 1, 1, 1, 1)
+        return out
 
     def forward(self, x_img, x_vector):
         output = self.predict(x_img, x_vector)

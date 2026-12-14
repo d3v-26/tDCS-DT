@@ -688,3 +688,37 @@ Overview and order: `experiments/README.md`.
 - `tdcs_report.py` draws `D5_montage_amplitude.png`: the scale ratio by montage × cohort, and mean bias per true-|J| bin by montage.
 - `summary.md` reports the median ratio per montage.
 - Re-testing seed 0 (part of 00) gives D5 for A without any training.
+
+---
+
+## 13. Experiments 01–04 implemented; GPU guidance from the HiPerGator docs (2026-12-14)
+
+**Code** (branch `chore/foundations`). All flags default to the original model, and checkpoint keys are unchanged.
+| Exp | Flag / script | Implementation | Extra params (f=24) |
+|---|---|---|---|
+| 01 | `test.py -split Val`, `-montage_scale`; `experiments/scripts/fit_montage_scale.py` | exact MAE-optimal gain per montage on Val = p-weighted median of t/p (histogram, 5e-4 bins), subject-bootstrap CI | 0 |
+| 02 | `-montage_scale_param exp` | `out · exp(a_m)` after the head, a = 0 at init, no weight decay on a; history CSV logs exp(a_m) | 2 |
+| 03 | `-montage_cond film` | `swin_encode`/`swin_decode` split of MONAI's forward; zero-init `Linear(2→2C)` FiLM after decoder5..1 | 2,304 |
+| 04 | `-decoder per_montage` | shared swinViT + encoders; montage 0 uses the backbone decoder, montage 1 a fresh `decoder5..out` + head; batch routed by montage; DDP `find_unused_parameters` set automatically | 4,899,485 |
+
+The FiLM count in the spec was first written as 4.5k; the decoder blocks output 8f, 4f, 2f, f, f channels, so it is 2,304.
+
+**Tests.** `tests/test_montage_variants.py` (12):
+- refactored encode/decode = MONAI forward;
+- gain and FiLM are the identity at init;
+- per-sample gain, including the sliding-window broadcast;
+- no weight decay on the gain;
+- FiLM receives gradient and becomes montage-dependent;
+- per-montage: mixed batch = single samples, decoders isolated, independent init, routing;
+- the fitted scale recovers known gains 0.9 / 1.1;
+- `-montage_scale` parsing.
+
+The slow e2e test now trains each variant for 1 batch, re-tests it from its checkpoint args, and runs the 01 chain (Val → fit → scaled Test).
+
+**GPU guidance (UFIT-RC docs, checked 2026-12-14).**
+- L4: `hpg-turin`, 3 per node, 24 GB, 4 cores reserved per GPU, 14 d max.
+- RTX PRO 6000: `hpg-rtx6000`, 8 per node, 96 GB, 16 cores per GPU, GRES type `rtx-pro-6000`.
+- B200: `hpg-b200`.
+- `--gpus=` hides use from `slurmInfo`; `--gres=gpu:TYPE:N` reports it.
+
+**Decision (user, 2026-12-14):** train on multiple L4s or the RTX PRO 6000s. New `slurm/train_l4.sbatch` runs DDP on N L4s with batch 1 per GPU (2 L4 = global batch 2). Every arm of a comparison must use the same GPU setup (see `.claude/skills/hpg-slurm`, `experiments/README.md`).

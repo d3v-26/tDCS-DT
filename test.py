@@ -17,7 +17,20 @@ from monai.metrics import SSIMMetric
 
 #Load Custom
 from utils import (create_test_dataloader, MultiModel, ECE_FUNCS, mscr_loss, parse_args_with_config, cohort,
-                   error_diagnostics)
+                   error_diagnostics, MONTAGES)
+
+
+def parse_montage_scale(spec):
+    """'F3F4=0.97,C3Fp2=1.03' or a montage_scale.json (fit_montage_scale.py) -> {montage: scale}; None -> {}."""
+    if not spec:
+        return {}
+    if spec.endswith('.json'):
+        with open(spec) as f:
+            return {m: float(v['scale']) for m, v in json.load(f)['montages'].items()}
+    out = dict(kv.split('=') for kv in spec.split(','))
+    if set(out) != set(MONTAGES):
+        raise ValueError(f'-montage_scale needs exactly {MONTAGES}, got {sorted(out)}')
+    return {m: float(v) for m, v in out.items()}
 
 
 def center_crop(t, roi):
@@ -43,6 +56,14 @@ def main():
     parser.add_argument('-out_channels', type=int, default=1)
     parser.add_argument('-feature_size', type=int, default=None)
     parser.add_argument('-flash_attention', action='store_true')
+    parser.add_argument('-montage_scale_param', choices=['none', 'exp'], default=None)
+    parser.add_argument('-montage_cond', choices=['head', 'film'], default=None)
+    parser.add_argument('-decoder', choices=['shared', 'per_montage'], default=None)
+    parser.add_argument('-split', choices=['Test', 'Val'], default='Test',
+                        help='Val: evaluate the validation split the same way (used to fit -montage_scale, exp 01)')
+    parser.add_argument('-montage_scale', type=str, default=None,
+                        help='post-hoc gain per montage applied to the prediction before metrics/saving (exp 01): '
+                             '"F3F4=0.97,C3Fp2=1.03" or a montage_scale.json from fit_montage_scale.py')
     parser.add_argument('-save_path', type=str, default='Models/best_model.pth', help='trained model (state_dict)')
     parser.add_argument('-results_path', type=str, default='best_model', help='sub-folder of Results/')
     parser.add_argument('-sw_batch_size', type=int, default=4)
@@ -55,14 +76,16 @@ def main():
                         help='keep the all-zero test label 117166_C3Fp2 (n=88, as in NOTES 7b)')
     args = parse_args_with_config(parser)
 
-    fallback = {'x': 256, 'y': 256, 'z': 256, 'head': 'conv1', 'montage_norm': 'batch', 'feature_size': 24}
+    fallback = {'x': 256, 'y': 256, 'z': 256, 'head': 'conv1', 'montage_norm': 'batch', 'feature_size': 24,
+                'montage_scale_param': 'none', 'montage_cond': 'head', 'decoder': 'shared'}
     last = os.path.splitext(args.save_path)[0] + '_last.pth'
     train_args = torch.load(last, map_location='cpu', weights_only=False).get('args', {}) if os.path.exists(last) else {}
     for k, v in fallback.items():
         if getattr(args, k) is None:
             setattr(args, k, train_args.get(k, v))
     print(f'Config: roi {args.x}x{args.y}x{args.z}, head {args.head}, montage_norm {args.montage_norm}, '
-          f'feature_size {args.feature_size} (from {last if train_args else "defaults"}); '
+          f'feature_size {args.feature_size}, montage scale {args.montage_scale_param}, cond {args.montage_cond}, '
+          f'decoder {args.decoder} (from {last if train_args else "defaults"}); '
           f'model forward in {args.amp}, metrics in fp32', flush=True)
 
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
@@ -70,12 +93,17 @@ def main():
     roi = (args.x, args.y, args.z)
 
     print('Loading Data...', flush=True)
-    test_loader = create_test_dataloader(args.root_dir, label_clip=args.label_clip, exclude=not args.include_empty)
+    test_loader = create_test_dataloader(args.root_dir, label_clip=args.label_clip, exclude=not args.include_empty,
+                                         split=args.split)
+    scale = parse_montage_scale(args.montage_scale)
+    if scale:
+        print(f'Post-hoc montage scale: {scale}', flush=True)
 
     print('Define Model...', flush=True)
     model = MultiModel(args.in_channels_img, args.in_channels_vector, args.out_channels, *roi,
                        feature_size=args.feature_size, use_flash_attention=args.flash_attention,
-                       head=args.head, montage_norm=args.montage_norm).to(device)
+                       head=args.head, montage_norm=args.montage_norm, montage_scale_param=args.montage_scale_param,
+                       montage_cond=args.montage_cond, decoder=args.decoder).to(device)
     model.load_state_dict(torch.load(args.save_path, map_location=device))
     model.eval()
 
@@ -103,6 +131,8 @@ def main():
                 output = inferer(inputs=input_data, network=lambda x: model.predict(x, vector))
                 output_class = model(center_crop(input_data, roi), vector)[1].argmax(dim=1)
             output = output.float()
+            if scale:
+                output = output * scale[MONTAGES[int(batch['montage'][0])]]
 
             m = {
                 'MAE': torch.abs(output - label).mean().item(),
@@ -126,7 +156,7 @@ def main():
                     metrics[g][k] += v
 
             if not args.no_save:
-                affine = np.load(os.path.join(args.root_dir, 'Test', f"{batch['subject'][0]}_affine.npy"))
+                affine = np.load(os.path.join(args.root_dir, args.split, f"{batch['subject'][0]}_affine.npy"))
                 nib.save(nib.Nifti1Image(output.squeeze().cpu().numpy(), affine),
                          os.path.join(results_dir, f'{name}_output_J.nii.gz'))
             print(f'Finished Running: {name}, ' + ', '.join(f'{k}: {v:.5f}' for k, v in m.items()), flush=True)
@@ -145,7 +175,7 @@ def main():
                 w.writeheader()
                 w.writerows(data)
     with open(os.path.join(results_dir, 'summary.json'), 'w') as f:
-        json.dump({'model': args.save_path, 'config': {k: v for k, v in vars(args).items()}, 'groups': summary}, f,
+        json.dump({'model': args.save_path, 'split': args.split, 'montage_scale': scale, 'config': {k: v for k, v in vars(args).items()}, 'groups': summary}, f,
                   indent=1, default=str)
     print(f'Wrote per_sample.csv, binned.csv, summary.json to {results_dir}', flush=True)
 

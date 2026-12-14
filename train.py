@@ -45,6 +45,13 @@ def get_args(argv=None):
     parser.add_argument('-montage_norm', choices=['batch', 'instance', 'group'], default='instance',
                         help='EfficientNet norm (original: batch, which breaks at batch 1-2, NOTES 9b)')
     # --- optimisation ---
+    # montage-specific capacity (experiments 02-04); defaults = original model
+    parser.add_argument('-montage_scale_param', choices=['none', 'exp'], default='none',
+                        help='exp: learned per-montage output gain exp(a_m), no weight decay (exp 02)')
+    parser.add_argument('-montage_cond', choices=['head', 'film'], default='head',
+                        help='film: zero-init FiLM of every decoder block by the montage vector (exp 03)')
+    parser.add_argument('-decoder', choices=['shared', 'per_montage'], default='shared',
+                        help='per_montage: one decoder + head per montage on a shared encoder (exp 04)')
     parser.add_argument('-lr', type=float, default=1e-4, help='original used Adam 1e-3')
     parser.add_argument('-weight_decay', type=float, default=1e-5)
     parser.add_argument('-warmup_epochs', type=float, default=2)
@@ -129,11 +136,13 @@ def main():
     model = MultiModel(args.in_channels_img, args.in_channels_vector, args.out_channels, args.x, args.y, args.z,
                        feature_size=args.feature_size, use_checkpoint=args.use_checkpoint,
                        use_flash_attention=args.flash_attention, head=args.head,
-                       montage_norm=args.montage_norm).to(device)
+                       montage_norm=args.montage_norm, montage_scale_param=args.montage_scale_param,
+                       montage_cond=args.montage_cond, decoder=args.decoder).to(device)
     log(f'  parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
     log(f'  config: roi {args.x}x{args.y}x{args.z}, head {args.head}, montage_norm {args.montage_norm}, '
         f'ECE {args.ece} (w {args.w_ece}), CE w {args.w_class}, aug {args.aug}, label_clip {args.label_clip}, '
-        f'patience {args.patience}')
+        f'patience {args.patience}, montage scale {args.montage_scale_param}, cond {args.montage_cond}, '
+        f'decoder {args.decoder}')
     ece_fn = ECE_FUNCS[args.ece]
 
     inferer = SlidingWindowInferer(roi_size=(args.x, args.y, args.z), sw_batch_size=args.sw_batch_size,
@@ -141,7 +150,12 @@ def main():
 
     criterion1 = nn.L1Loss()
     criterion2 = nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.montage_scale_param == 'exp':  # weight decay would pull the gains toward 1 (exp 02)
+        params = [{'params': [p for n, p in model.named_parameters() if n != 'montage_log_scale']},
+                  {'params': [model.montage_log_scale], 'weight_decay': 0.0}]
+    else:
+        params = model.parameters()
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
 
     steps_per_epoch = args.limit_batches or len(train_loader)
     total_steps = args.num_epochs * steps_per_epoch
@@ -155,7 +169,8 @@ def main():
     hist_path = os.path.splitext(args.save_path)[0] + '_history.csv'
     if is_main and (not args.resume or not os.path.exists(hist_path)):  # resumed pre-history runs get a new file
         with open(hist_path, 'w') as f:
-            f.write('epoch,train_L1,train_CE,train_ECE,train_total,train_out_pos,val_MAE,lr,epoch_time_s\n')
+            f.write('epoch,train_L1,train_CE,train_ECE,train_total,train_out_pos,val_MAE,lr,epoch_time_s' +
+                    (',scale_F3F4,scale_C3Fp2' if args.montage_scale_param == 'exp' else '') + '\n')
     start_epoch, best_mae, best_epoch, it_num, bad_vals = 0, float('inf'), -1, 0, 0
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device)
@@ -167,7 +182,9 @@ def main():
         bad_vals = ckpt.get('bad_vals', 0)
         log(f'Resumed from {args.resume} at epoch {start_epoch}')
 
-    train_model = DDP(model, device_ids=[local_rank]) if distributed else model
+    # per-montage decoders: a GPU's batch may hold one montage only, so the other decoder gets no gradient there
+    train_model = DDP(model, device_ids=[local_rank], find_unused_parameters=args.decoder == 'per_montage') \
+        if distributed else model
     if args.compile:
         train_model = torch.compile(train_model)
 
@@ -247,7 +264,9 @@ def main():
             ep = (ep_sums / max(1, ep_n)).tolist()
             with open(hist_path, 'a') as f:
                 f.write(f'{epoch + 1},' + ','.join(f'{v:.6g}' for v in ep) +
-                        f',{"" if avg_mae is None else f"{avg_mae:.6g}"},{sched.get_last_lr()[0]:.6g},{epoch_time:.1f}\n')
+                        f',{"" if avg_mae is None else f"{avg_mae:.6g}"},{sched.get_last_lr()[0]:.6g},{epoch_time:.1f}' +
+                        (''.join(f',{v:.6g}' for v in torch.exp(model.montage_log_scale).tolist())
+                         if args.montage_scale_param == 'exp' else '') + '\n')
             torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'scheduler': sched.state_dict(),
                         'scaler': scaler.state_dict(), 'epoch': epoch, 'best_mae': best_mae, 'best_epoch': best_epoch,
                         'it': it_num, 'bad_vals': bad_vals, 'args': vars(args)}, last_path)

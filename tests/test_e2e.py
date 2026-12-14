@@ -50,3 +50,32 @@ def test_micro_run(tmp_path):
          '--out', str(rep)], cwd)
     assert {'R1_group_bars.png', 'R4_slice_panels.png', 'D2_error_by_magnitude.png', 'summary.md'} <= set(
         os.listdir(rep))
+
+
+@pytest.mark.slow
+def test_variants_and_posthoc_scale(tmp_path):
+    """Each montage variant trains 1 batch, saves, and is re-tested from its checkpoint args; exp 01 path:
+    test.py -split Val -> fit_montage_scale.py -> test.py -montage_scale json."""
+    cache = write_cache(str(tmp_path / 'cache'), {'Train': ['s1', 's2'], 'Val': ['v1', 'v2'], 'Test': ['t1']},
+                        shape=(96, 96, 96))
+    cwd = str(tmp_path)
+    for name, flags in (('gain', ['-montage_scale_param', 'exp']), ('film', ['-montage_cond', 'film']),
+                        ('dec', ['-decoder', 'per_montage'])):
+        run([os.path.join(ROOT, 'train.py'), '-root_dir', cache, '-batch_size', '2', '-val_every', '1',
+             '-limit_batches', '1', '-num_workers', '0', '-amp', 'none', '-num_epochs', '1',
+             '-save_path', f'm/{name}.pth', *COMMON, *flags], cwd)
+        out = run([os.path.join(ROOT, 'test.py'), '-root_dir', cache, '-save_path', f'm/{name}.pth', '-results_path',
+                   name, '-limit', '2', '-amp', 'none', '-sw_batch_size', '1', '-no_save'], cwd)
+        assert flags[1] in out.split('Config:')[1].split('\n')[0]  # variant restored from the checkpoint args
+    hist = (tmp_path / 'm' / 'gain_history.csv').read_text().splitlines()
+    assert hist[0].endswith('scale_F3F4,scale_C3Fp2') and len(hist[1].split(',')) == 11
+
+    base = [os.path.join(ROOT, 'test.py'), '-root_dir', cache, '-save_path', 'm/gain.pth', '-amp', 'none',
+            '-sw_batch_size', '1']
+    run(base + ['-split', 'Val', '-results_path', 'gain_val'], cwd)
+    res = tmp_path / 'Results' / 'gain_val'
+    run([os.path.join(ROOT, 'experiments', 'scripts', 'fit_montage_scale.py'), '--results', str(res), '--cache', cache,
+         '--n_boot', '20'], cwd)
+    out = run(base + ['-results_path', 'gain_scaled', '-no_save', '-montage_scale', str(res / 'montage_scale.json')],
+              cwd)
+    assert 'Post-hoc montage scale' in out
