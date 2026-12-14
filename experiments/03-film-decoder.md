@@ -1,0 +1,27 @@
+# 03-film-decoder
+- Hypothesis: the conflict is not only amplitude. The two montages need different spatial features, because their fields peak in different places with different shapes. Today the decoder never sees the montage: the one-hot enters only at the head, after `decoder1`. FiLM conditioning at every decoder level gives montage-specific features with almost no extra parameters, and still allows new montages later (continuous electrode encodings), unlike separate decoders.
+- Change vs baseline: one factor. After each SwinUNETR decoder block (`decoder5`, `decoder4`, `decoder3`, `decoder2`, `decoder1`), apply `h ← h · (1 + γ(v)) + β(v)`. Here `γ, β = Linear(2 → C_l)` of the montage vector v, with C_l = 16f, 8f, 4f, 2f, f (f = feature_size = 24: 384, 192, 96, 48, 24 channels). The Linear layers are **zero-initialised**, so the model starts identical to A. This adds 6·ΣC_l = 6·744 ≈ 4.5k parameters. The one-hot concat at the head stays.
+- Baseline: A legacy, 3 seeds. Also compared with 02 and 04 in one report.
+- Primary metric: All-group test MAE, paired vs A.
+  Secondary: SSIM, MSE, ECE_eq2, Old/Young, D5, and the montage gap (MAE C3-Fp2 vs F3-F4).
+- Success criterion:
+  - Paired ΔMAE < 0 with the CI excluding 0.
+  - 03 beats 02 → spatial features matter beyond amplitude.
+  - 03 ≈ 04 → FiLM is the preferred design (generalises, ~1100× fewer extra parameters).
+- Risks / how it could fool us:
+  - The SwinUNETR forward has to be re-implemented to insert FiLM. This must not change the default path. Test: FiLM off gives the same output as `monai SwinUNETR.forward` to 1e-6 with the same weights.
+  - Checkpoint keys must stay compatible: wrap the MONAI module, do not rename its submodules.
+  - Sliding window: the batch-1 vector must broadcast to all windows, as in `predict`.
+- Compute: 3 seeds × ~5.5 h ≈ 17 GPU-h (the overhead is negligible), plus tests.
+- Code changes (default = current behaviour):
+  - `-montage_cond head|film` (default head) in `train.py`, stored in checkpoint `args` and read by `test.py`.
+  - `utils.py`:
+    - `FiLMSwinUNETR(SwinUNETR)` with `forward(x, v)` copying MONAI 1.6's forward (encoder path unchanged) and applying FiLM after each decoder block;
+    - `MultiModel` builds it when `montage_cond == 'film'` and passes the vector to the backbone.
+  - Tests:
+    - zero-init FiLM = baseline output;
+    - FiLM off = MONAI forward;
+    - gradients reach γ/β;
+    - the FiLM output depends on the montage after one optimizer step.
+- Config: `configs/p128_film.yaml` = A + `montage_cond: film`.
+- Status: proposed

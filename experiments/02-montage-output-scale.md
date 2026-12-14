@@ -1,0 +1,23 @@
+# 02-montage-output-scale
+- Hypothesis: the shared network cannot set a different amplitude per montage. In the current head (`Conv3d([features, one-hot]) → ReLU`), the one-hot channels only add a **per-montage offset** to the pre-activation; there is no per-montage **gain**. Learning one gain per montage, trained end to end, removes the amplitude conflict, and the rest of the network no longer has to compromise on it. That should beat the post-hoc fix (01).
+- Change vs baseline: one factor. After the head, `y = exp(a_m) · head(x)` with a learnable `a ∈ R^2` initialised to 0 (identity at the start); m is the montage index. This adds 2 parameters. Scaling after the ReLU equals scaling before it, because exp(a) > 0.
+- Baseline: A legacy, 3 seeds (from 00). Secondary comparison: 01 applied to A.
+- Primary metric: All-group test MAE, paired vs A, seed-averaged.
+  Secondary: SSIM, MSE, ECE_eq2, Old/Young, the learned `exp(a_m)`, and D5 (scale ratio per montage).
+- Success criterion:
+  - Paired ΔMAE < 0 with the 95% CI excluding 0.
+  - "Reproduced the external result" = mean All MAE over 3 seeds ≤ 0.02885 and SSIM ≥ 0.8313.
+  - If 02 is about as good as 04, prefer 02: 2 parameters, and it still works with any number of montages.
+- Risks / how it could fool us:
+  - The gain can trade off against the head's conv weights (scale symmetry). That is harmless for the output, but `exp(a_m)` is only interpretable as a ratio, `exp(a_F3F4 − a_C3Fp2)`.
+  - Weight decay must not apply to `a`. Put it in a no-decay parameter group; otherwise AdamW pulls it toward 0, which is a bias toward identity.
+  - No lr change: same config as A.
+- Compute: 3 seeds × ~5.5 h × 1 RTX PRO 6000 ≈ 17 GPU-h, plus 3 test jobs.
+- Code changes (default = current behaviour):
+  - `-montage_scale_param none|exp` (default none) in `train.py`, stored in checkpoint `args`. `test.py` reads it through the existing `_last.pth` fallback; old checkpoints default to none.
+  - `MultiModel.predict`: if enabled, `out = out * torch.exp(self.montage_log_scale)[m].view(-1,1,1,1,1)`, where m = `vector[:, :, 0].argmax(1)`. The batch-1 vector broadcast for sliding windows still works.
+  - `train.py`: the AdamW param groups exclude `montage_log_scale` from weight decay.
+  - The history CSV logs `exp(a_m)` per epoch (2 extra columns, only when enabled).
+  - Tests: identity at init (flag on = flag off at step 0); the scale is applied per sample in a mixed-montage batch; old checkpoints load.
+- Config: `configs/p128_montage_scale.yaml` = A + `montage_scale_param: exp`.
+- Status: proposed

@@ -47,6 +47,7 @@ def test_error_diagnostics():
     assert s['p99_label'] == pytest.approx(2.0)  # top voxel of the 4 in the mask
     assert s['p99_relerr'] == pytest.approx(-0.5)
     assert s['hotspot_err_share'] == pytest.approx(1.0 / 1.26)
+    assert s['scale_ratio'] == pytest.approx((0.04 + 0.10 + 0.5 + 1.0) / (0.03 + 0.15 + 0.5 + 2.0))
     assert len(bins) == len(LABEL_BIN_EDGES) - 1
     assert bins[0]['count'] == 2 and bins[0]['bias'] == pytest.approx(0.0, abs=1e-7)
     assert bins[-1]['count'] == 1 and bins[-1]['bias'] == pytest.approx(-1.0)

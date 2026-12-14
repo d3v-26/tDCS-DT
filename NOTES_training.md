@@ -663,3 +663,28 @@ the same L1/CE/ECE and val MAE as `main` (checked with seed 0, 96³, 1 batch).
 Run `experiments/00-baseline-seeds.md` on HPG (user approval for each sbatch). Then pick the first method experiment from
 the D-figures. Candidates: cohort gap → harmonization/augmentation; error share by magnitude → weighted or physics loss;
 the learning curve → schedule.
+
+---
+
+## 12. Montage-conflict experiments: specs 01–04 and the D5 diagnostic (2026-12-14)
+
+**Input (external, single run).** A lab colleague trained a variant with separate decoders per montage on a copy of
+main. Its test output (same test.py, n=87): All MAE 0.02885 / SSIM 0.8313, Old 0.01783 / 0.9048, Young 0.04066 / 0.7526,
+vs A 0.02971 / 0.8143 (−2.9 % MAE). The colleague's ±3 % perturbation plot of shared head/output parameters shows opposite effects for the two montages: −3 %
+helps F3-F4 and hurts C3-Fp2, +3 % the reverse. Effects are about 1–2 × 10⁻⁴ MAE and nearly antisymmetric.
+
+**Reading.** Opposite per-task sensitivities are expected at the optimum of any shared multi-task loss, so the plot
+alone does not prove the shared decoder is the problem. The antisymmetric pattern under weight scaling does suggest a
+**montage-specific amplitude** error (F3-F4 too high, C3-Fp2 too low). The current head can add a per-montage offset
+(through the one-hot channels into the conv) but not a per-montage gain.
+
+**Decision (user, 2026-12-14).** Do not use the colleague's code. Re-implement independently, reproduce or beat the
+numbers above. Specs written (all `proposed`), in increasing capacity:
+01 post-hoc per-montage scale (no training) → 02 learned per-montage gain → 03 FiLM decoder → 04 per-montage decoders.
+Overview and order: `experiments/README.md`.
+
+**D5 diagnostic added.**
+- `error_diagnostics` now also returns `scale_ratio` = sum(pred)/sum(label) inside the head.
+- `tdcs_report.py` draws `D5_montage_amplitude.png`: the scale ratio by montage × cohort, and mean bias per true-|J| bin by montage.
+- `summary.md` reports the median ratio per montage.
+- Re-testing seed 0 (part of 00) gives D5 for A without any training.

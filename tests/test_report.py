@@ -24,7 +24,8 @@ def _fake_results(d, shift, seed):
             rows.append({'name': f's{i}_{m}', 'subject': f's{i}', 'montage': m, 'group': group, 'MAE': mae,
                          'MSE': mae * 0.8, 'SSIM': 0.9 - mae, 'MSCR': mae, 'ECE_eq2': mae / 2, 'ECE_legacy': mae * 9,
                          'Accuracy': 100.0, 'NegFrac': 0.0, 'MAE_mask': mae * 2, 'p99_label': 1.0,
-                         'p99_pred': 0.9, 'p99_relerr': -0.1, 'hotspot_err_share': 0.1})
+                         'p99_pred': 0.9, 'p99_relerr': -0.1, 'hotspot_err_share': 0.1,
+                         'scale_ratio': 1.05 if m == 'F3F4' else 0.95})
             for b in range(len(LABEL_BIN_EDGES) - 1):
                 bins.append({'name': f's{i}_{m}', 'subject': f's{i}', 'montage': m, 'group': group, 'bin': b,
                              'lo': LABEL_BIN_EDGES[b], 'hi': LABEL_BIN_EDGES[b + 1], 'count': 1000 // (b + 1),
@@ -47,10 +48,12 @@ def test_report_end_to_end(tmp_path):
     tdcs_report.main(['--run', 'A=' + ','.join(a), '--run', 'B=' + ','.join(b), '--baseline', 'A', '--paper',
                       '--history', f'A={hist}', '--out', str(out)])
     figs = {'R1_group_bars.png', 'R2_paired_scatter.png', 'R3_paired_diff_ci.png', 'D1_subject_spread.png',
-            'D2_error_by_magnitude.png', 'D3_peak_field_error.png', 'D4_learning_curves.png'}
+            'D2_error_by_magnitude.png', 'D3_peak_field_error.png', 'D4_learning_curves.png',
+            'D5_montage_amplitude.png'}
     assert figs <= set(os.listdir(out))
     md = (out / 'summary.md').read_text()
     assert 'Paired comparison vs A' in md and 'Diagnostics: where to improve next' in md
+    assert 'F3-F4 1.050, C3-Fp2 0.950' in md
 
 
 def test_paired_ci_detects_shift(tmp_path):

@@ -1,0 +1,28 @@
+# 01-posthoc-montage-scale
+- Hypothesis: much of the gain reported for per-montage decoders comes from a montage-specific amplitude error. The shared model over-predicts F3-F4 and under-predicts C3-Fp2 and settles between them; the colleague's ±3% perturbation plot shows this pattern. A single scale factor per montage, fitted on validation, then removes most of that error with no retraining.
+- Change vs baseline: no training. For a trained model, fit `s_F3F4`, `s_C3Fp2` on the **Val** split by minimizing full-volume MAE of `s_m · prediction`. Apply them on Test.
+- Baseline: A legacy, the same model without scaling. Seed 0 now; seeds 1–2 when `00-baseline-seeds` finishes. Run it on B as well.
+- Primary metric: All-group test MAE, scaled − unscaled, paired per sample.
+  Secondary:
+  - SSIM, MSE, and ECE_eq2 (calibration should improve if the hypothesis holds);
+  - the Old/Young split;
+  - the fitted `s_m` values themselves.
+- Success criterion: paired ΔMAE < 0 with the 95% subject-bootstrap CI excluding 0. We also compare against the external single run (All MAE 0.02885, SSIM 0.8313):
+  - ΔMAE ≤ −0.0005 (more than half of the external −0.00086): amplitude explains most of the gain, so prioritise 02;
+  - ΔMAE ≈ 0: amplitude is not the story, so go to 03/04.
+- Expected `s_m`: `s_F3F4` < 1 and `s_C3Fp2` > 1. The opposite signs in the perturbation plot predict this. If the fitted values disagree, that already says the conflict is not a global scale.
+- Risks / how it could fool us:
+  - Fitting on Test would leak. Fit on **Val only**, and put the fitted values in `summary.json`.
+  - Val has n=44 subjects, so the `s_m` estimates are noisy. Report a bootstrap CI over Val subjects for each `s_m`.
+  - MAE is minimized by a median-type estimator, so the s that minimizes MAE can differ from the s that minimizes MSE. Optimize MAE (the selection metric) and also report MSE.
+- Compute: one GPU job per model of about 15 min (Val + Test inference, `hpg-rtx6000`, 1 GPU). About 0.25 GPU-h per model, ~1.5 GPU-h for A and B × 3 seeds.
+- Code changes (flags off = identical outputs):
+  - `test.py -split Test|Val` (default Test). Val is evaluated exactly like Test.
+  - `test.py -montage_scale F3F4=<s>,C3Fp2=<s>` (default none): multiplies the prediction before metrics and before saving.
+  - New `experiments/scripts/fit_montage_scale.py`:
+    - runs the model on Val with the same sliding-window settings;
+    - for each montage, grid-searches s ∈ [0.80, 1.20] in 0.0025 steps, accumulating Σ|s·p − t| per volume on the GPU in chunks;
+    - writes `Results/<name>/montage_scale.json` with s, the Val MAE before and after, and a subject-bootstrap CI.
+  - Tests: a synthetic case where the label is 0.9 × pred for F3F4 and 1.1 × pred for C3Fp2 recovers s within one grid step; with no scale flag, test.py output is unchanged.
+- Report: R1–R3 compare A with A+scale. Add the per-montage scale-ratio diagnostic (D5, see below) before and after scaling.
+- Status: proposed

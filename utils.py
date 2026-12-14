@@ -313,14 +313,15 @@ def error_diagnostics(output, label, eps=1e-6):
     Returns (scalars, bins):
       scalars: brain-masked MAE (label > eps), p99 of label/prediction inside the mask and their relative error
                (robust peak |J|, the quantity tDCS dosing papers report), and the share of the total absolute error
-               that sits in the top 1% of label voxels (hot spots).
+               that sits in the top 1% of label voxels (hot spots), and scale_ratio = sum(pred)/sum(label) inside the
+               mask (global amplitude: > 1 over-predicts; a per-montage difference = montage amplitude conflict).
       bins:    per true-|J| bin (LABEL_BIN_EDGES): voxel count, MAE and mean bias (pred - label).
     """
     p, t = output.float().flatten(), label.float().flatten()
     err = p - t
     mask = t > eps
     s = {'MAE_mask': float('nan'), 'p99_label': float('nan'), 'p99_pred': float('nan'),
-         'p99_relerr': float('nan'), 'hotspot_err_share': float('nan')}
+         'p99_relerr': float('nan'), 'hotspot_err_share': float('nan'), 'scale_ratio': float('nan')}
     n = int(mask.sum())
     if n > 0:
         k = max(1, int(round(0.99 * n)))
@@ -330,7 +331,8 @@ def error_diagnostics(output, label, eps=1e-6):
         hot = mask & (t >= p99_t)
         s.update(MAE_mask=err[mask].abs().mean().item(), p99_label=p99_t, p99_pred=p99_p,
                  p99_relerr=(p99_p - p99_t) / p99_t if p99_t > 0 else float('nan'),
-                 hotspot_err_share=(err[hot].abs().sum() / err.abs().sum().clamp(min=1e-12)).item())
+                 hotspot_err_share=(err[hot].abs().sum() / err.abs().sum().clamp(min=1e-12)).item(),
+                 scale_ratio=(pm.sum() / tm.sum()).item())
     edges = torch.tensor(LABEL_BIN_EDGES, device=t.device)
     idx = torch.bucketize(t.clamp(max=LABEL_BIN_EDGES[-1]), edges[1:-1], right=True)
     nb = len(LABEL_BIN_EDGES) - 1

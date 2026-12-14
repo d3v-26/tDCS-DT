@@ -1,0 +1,32 @@
+# 04-per-montage-decoder
+- Hypothesis: separate decoders per montage, with a shared encoder, remove the optimisation conflict between montages and improve both. A lab colleague's single run reports All MAE 0.02885 / SSIM 0.8313 (Old 0.01783 / 0.9048, Young 0.04066 / 0.7526; test n=87, same test.py) vs A 0.02971 / 0.8143. **Their code is not used**: this is an independent re-implementation from the idea alone. Their exact design (which blocks are split, init, schedule) is unknown.
+- Change vs baseline: one factor. The encoder stays shared: `swinViT`, `encoder1–4`, `encoder10` (the bottleneck conv on the deepest stage). Each montage m gets its own copy of `decoder5 → decoder1 → out` and its own head. Both copies start from independent random init (same seed stream), trained from scratch with A's config. This adds about 4.9M parameters (15.7M → 20.6M for SwinUNETR).
+- Baseline: A legacy, 3 seeds. The same report includes 01–03.
+- Primary metric: All-group test MAE, paired vs A.
+  Secondary: SSIM, MSE, ECE_eq2, Old/Young, the montage gap, and D5.
+- Success criterion:
+  - Reproduce: mean over 3 seeds of All MAE ≤ 0.02885 and SSIM ≥ 0.8313, plus paired ΔMAE vs A with the CI excluding 0.
+  - Better them: one of 02/03/04 beats those numbers with the CI vs A excluding 0.
+  - If 04 is not better than 03 (paired, CI), report that FiLM gives the same benefit at a fraction of the parameters.
+- Routing:
+  - Each sample goes through its montage's decoder (index = `vector[:, :, 0].argmax(1)`). The batch is split by montage index, each part is decoded, and the outputs are scattered back in the original order.
+  - Sliding-window inference uses one montage for all windows of a volume, so it needs no change.
+  - The montage classifier (EfficientNet + CE) stays as in A.
+- Risks / how it could fool us:
+  - **Half the data per decoder.** Each decoder sees about 354 subjects × 1 montage. The gain could fade or reverse; that is part of the answer.
+  - **Batch with one montage.** With batch 2 and random sampling, ~50% of batches contain only one montage, so the other decoder gets no gradient that step. AdamW then still applies weight decay to it, and the effective learning rate per decoder is about halved. Option (only if needed, as a separate change): a montage-balanced sampler (one F3-F4 + one C3-Fp2 per batch). Not part of this experiment.
+  - **DDP**: unused parameters in single-montage batches would need `find_unused_parameters=True`. train128 is single-GPU, so this is n/a for this run. Raise an error if DDP and per-montage decoders are combined without the flag.
+  - Parameter count differs from A, so part of any gain could be capacity alone. 03 (FiLM, +4.5k parameters) is the control for that.
+- Compute: 3 seeds × ~6 h (a slightly heavier decoder pass) ≈ 18 GPU-h. Memory is fine: +4.9M parameters on 96 GB.
+- Code changes (default = current behaviour):
+  - `-decoder shared|per_montage` (default shared) in `train.py`, stored in checkpoint `args` and read by `test.py`.
+  - `utils.py`:
+    - `PerMontageSwinUNETR`, built from a SwinUNETR: shared encoder modules, `nn.ModuleList` of decoder stacks, `forward(x, montage_idx)`;
+    - the per-montage heads live in a `ModuleList` in `MultiModel`.
+  - Tests:
+    - a mixed batch gives the same output as running each sample alone;
+    - montage 0 samples never touch decoder 1 (no grad);
+    - with `-decoder shared`, the model is unchanged;
+    - parameter count = A + decoder copy.
+- Config: `configs/p128_per_montage_decoder.yaml` = A + `decoder: per_montage`.
+- Status: proposed
